@@ -97,29 +97,41 @@ jobs:
           echo "code=$NEXT_CODE" >> "$GITHUB_OUTPUT"
           echo "name=$NEXT_NAME" >> "$GITHUB_OUTPUT"
 
-      - name: Build Release APK
-        run: ./gradlew assembleRelease --no-daemon --stacktrace
+      - name: Build Split Release APKs (arm64-v8a & armeabi-v7a)
+        run: ./gradlew assembleRelease -PenableAbiSplits=true --no-daemon --stacktrace
 
-      - name: Verify APK Signing Certificate & Compute SHA-256
+      - name: Verify APK Signing Certificates & Compute SHA-256
         id: verify
         run: |
-          APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
-          if [ -z "$APK_PATH" ]; then
-            echo "::error::No release APK found"
+          ARM64_SRC=$(find app/build/outputs/apk/release -name "*arm64-v8a*.apk" | head -n 1)
+          ARMV7_SRC=$(find app/build/outputs/apk/release -name "*armeabi-v7a*.apk" | head -n 1)
+          if [ -z "$ARM64_SRC" ] || [ -z "$ARMV7_SRC" ]; then
+            echo "::error::Expected split release APKs (arm64-v8a & armeabi-v7a) were not found"
+            ls -la app/build/outputs/apk/release || true
             exit 1
           fi
-          TARGET_APK="SakeAura-v${{ steps.version.outputs.name }}.apk"
-          cp "$APK_PATH" "$TARGET_APK"
+
+          ARM64_APK="SakeAura-v${{ steps.version.outputs.name }}-arm64-v8a.apk"
+          ARMV7_APK="SakeAura-v${{ steps.version.outputs.name }}-armeabi-v7a.apk"
+          cp "$ARM64_SRC" "$ARM64_APK"
+          cp "$ARMV7_SRC" "$ARMV7_APK"
+
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
-          "$APKSIGNER" verify --print-certs "$TARGET_APK"
-          CERT_SHA256=$("$APKSIGNER" verify --print-certs "$TARGET_APK" | grep "Signer #1 certificate SHA-256 digest:" | awk '{print $NF}')
+          "$APKSIGNER" verify --print-certs "$ARM64_APK"
+          "$APKSIGNER" verify --print-certs "$ARMV7_APK"
+
+          CERT_SHA256=$("$APKSIGNER" verify --print-certs "$ARM64_APK" | grep "Signer #1 certificate SHA-256 digest:" | awk '{print $NF}')
           if [ -n "${{ secrets.EXPECTED_CERT_SHA256 }}" ] && [ "$CERT_SHA256" != "${{ secrets.EXPECTED_CERT_SHA256 }}" ]; then
             echo "::error::Certificate mismatch! Expected ${{ secrets.EXPECTED_CERT_SHA256 }} got $CERT_SHA256"
             exit 1
           fi
-          APK_SHA256=$(sha256sum "$TARGET_APK" | awk '{print $1}')
-          echo "apk_file=$TARGET_APK" >> "$GITHUB_OUTPUT"
-          echo "apk_sha256=$APK_SHA256" >> "$GITHUB_OUTPUT"
+
+          SHA256_ARM64=$(sha256sum "$ARM64_APK" | awk '{print $1}')
+          SHA256_ARMV7=$(sha256sum "$ARMV7_APK" | awk '{print $1}')
+          echo "arm64_apk=$ARM64_APK" >> "$GITHUB_OUTPUT"
+          echo "armv7_apk=$ARMV7_APK" >> "$GITHUB_OUTPUT"
+          echo "sha256_arm64=$SHA256_ARM64" >> "$GITHUB_OUTPUT"
+          echo "sha256_armv7=$SHA256_ARMV7" >> "$GITHUB_OUTPUT"
           echo "cert_sha256=$CERT_SHA256" >> "$GITHUB_OUTPUT"
 
       - name: Commit version bump
@@ -140,6 +152,10 @@ jobs:
 
             APK_VERSION_CODE=${{ steps.version.outputs.code }}
             APK_VERSION_NAME=${{ steps.version.outputs.name }}
-            APK_SHA256=${{ steps.verify.outputs.apk_sha256 }}
+            APK_SHA256=${{ steps.verify.outputs.sha256_arm64 }}
+            APK_SHA256_ARM64=${{ steps.verify.outputs.sha256_arm64 }}
+            APK_SHA256_ARMV7=${{ steps.verify.outputs.sha256_armv7 }}
             CERT_SHA256=${{ steps.verify.outputs.cert_sha256 }}
-          files: ${{ steps.verify.outputs.apk_file }}
+          files: |
+            ${{ steps.verify.outputs.arm64_apk }}
+            ${{ steps.verify.outputs.armv7_apk }}

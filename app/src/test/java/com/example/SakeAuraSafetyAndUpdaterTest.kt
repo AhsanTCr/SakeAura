@@ -61,12 +61,22 @@ class SakeAuraSafetyAndUpdaterTest {
             APK_VERSION_CODE=12
             APK_VERSION_NAME=1.12
             APK_SHA256=abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789
+            APK_SHA256_ARM64=1111111111111111111111111111111111111111111111111111111111111111
+            APK_SHA256_ARMV7=2222222222222222222222222222222222222222222222222222222222222222
         """.trimIndent()
         assertEquals(12, GitHubSelfUpdater.parseVersionCode(body, "v1.12"))
         assertEquals("1.12", GitHubSelfUpdater.parseVersionName(body, "v1.12"))
         assertEquals(
             "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
             GitHubSelfUpdater.parseSha256(body)
+        )
+        assertEquals(
+            "1111111111111111111111111111111111111111111111111111111111111111",
+            GitHubSelfUpdater.parseSha256ForAbi(body, "arm64-v8a")
+        )
+        assertEquals(
+            "2222222222222222222222222222222222222222222222222222222222222222",
+            GitHubSelfUpdater.parseSha256ForAbi(body, "armeabi-v7a")
         )
         assertTrue(GitHubSelfUpdater.compareVersionNames("1.12", "1.05") > 0)
     }

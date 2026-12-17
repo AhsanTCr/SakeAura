@@ -135,24 +135,21 @@ object GitHubSelfUpdater {
             val tag = json.optString("tag_name")
             val body = json.optString("body")
             val assets = json.optJSONArray("assets") ?: return null
-            var apkUrl: String? = null
+            val apkAssets = mutableListOf<Pair<String, String>>()
             for (i in 0 until assets.length()) {
                 val asset = assets.optJSONObject(i) ?: continue
                 val name = asset.optString("name")
                 if (name.endsWith(".apk", ignoreCase = true)) {
-                    val download = asset.optString("browser_download_url")
-                    if (name.contains("universal", ignoreCase = true) || apkUrl == null) {
-                        apkUrl = download
-                    }
+                    apkAssets.add(name to asset.optString("browser_download_url"))
                 }
             }
-            val finalUrl = apkUrl ?: return null
+            val (selectedAbi, finalUrl) = selectBestApkForDevice(apkAssets) ?: return null
             return ReleaseMetadata(
                 tagName = tag,
                 versionCode = parseVersionCode(body, tag),
                 versionName = parseVersionName(body, tag),
                 apkDownloadUrl = finalUrl,
-                expectedApkSha256 = parseSha256(body),
+                expectedApkSha256 = parseSha256ForAbi(body, selectedAbi),
                 releaseNotes = body
             )
         }
@@ -179,12 +176,15 @@ object GitHubSelfUpdater {
         } ?: return null
 
         val regex = Regex("""href="(/[^"]+/releases/download/[^"]+\.apk)"""")
-        val match = regex.findAll(html).map { it.groupValues[1] }.firstOrNull() ?: return null
+        val candidates = regex.findAll(html)
+            .map { path -> path.groupValues[1].substringAfterLast('/') to "https://github.com${path.groupValues[1]}" }
+            .toList()
+        val (_, selectedUrl) = selectBestApkForDevice(candidates) ?: return null
         return ReleaseMetadata(
             tagName = resolvedTag,
             versionCode = parseVersionCode("", resolvedTag),
             versionName = resolvedTag.removePrefix("v"),
-            apkDownloadUrl = "https://github.com$match",
+            apkDownloadUrl = selectedUrl,
             expectedApkSha256 = null,
             releaseNotes = "Release $resolvedTag"
         )
@@ -426,6 +426,29 @@ object GitHubSelfUpdater {
     internal fun parseVersionName(body: String, tag: String): String {
         val bodyMatch = Regex("""APK_VERSION_NAME\s*=\s*([^\s\r\n]+)""").find(body)
         return bodyMatch?.groupValues?.get(1) ?: tag.removePrefix("v")
+    }
+
+    internal fun selectBestApkForDevice(assets: List<Pair<String, String>>): Pair<String?, String>? {
+        if (assets.isEmpty()) return null
+        val abis = Build.SUPPORTED_ABIS?.toList().orEmpty()
+        for (abi in abis) {
+            val match = assets.firstOrNull { (name, _) -> name.contains(abi, ignoreCase = true) }
+            if (match != null) return abi to match.second
+        }
+        val universal = assets.firstOrNull { (name, _) -> name.contains("universal", ignoreCase = true) }
+            ?: assets.first()
+        return null to universal.second
+    }
+
+    internal fun parseSha256ForAbi(body: String, abi: String?): String? {
+        if (abi.equals("arm64-v8a", ignoreCase = true)) {
+            Regex("""APK_SHA256_ARM64\s*=\s*([a-fA-F0-9]{64})""").find(body)
+                ?.groupValues?.get(1)?.let { return it }
+        } else if (abi.equals("armeabi-v7a", ignoreCase = true)) {
+            Regex("""APK_SHA256_ARMV7\s*=\s*([a-fA-F0-9]{64})""").find(body)
+                ?.groupValues?.get(1)?.let { return it }
+        }
+        return parseSha256(body)
     }
 
     internal fun parseSha256(body: String): String? {
