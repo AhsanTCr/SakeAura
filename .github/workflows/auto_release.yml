@@ -100,7 +100,7 @@ jobs:
       - name: Build Split Release APKs (arm64-v8a & armeabi-v7a)
         run: ./gradlew assembleRelease -PenableAbiSplits=true --no-daemon --stacktrace
 
-      - name: Verify APK Signing Certificates & Compute SHA-256
+      - name: Align, Sign (v1/v2/v3) & Verify Release APKs
         id: verify
         run: |
           ARM64_SRC=$(find app/build/outputs/apk/release -name "*arm64-v8a*.apk" | head -n 1)
@@ -111,14 +111,28 @@ jobs:
             exit 1
           fi
 
+          BUILD_TOOLS=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
+          ZIPALIGN="$BUILD_TOOLS/zipalign"
+          APKSIGNER="$BUILD_TOOLS/apksigner"
+
           ARM64_APK="SakeAura-v${{ steps.version.outputs.name }}-arm64-v8a.apk"
           ARMV7_APK="SakeAura-v${{ steps.version.outputs.name }}-armeabi-v7a.apk"
-          cp "$ARM64_SRC" "$ARM64_APK"
-          cp "$ARMV7_SRC" "$ARMV7_APK"
 
-          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
-          "$APKSIGNER" verify --print-certs "$ARM64_APK"
-          "$APKSIGNER" verify --print-certs "$ARMV7_APK"
+          "$ZIPALIGN" -p -f 4 "$ARM64_SRC" "$ARM64_APK"
+          "$ZIPALIGN" -p -f 4 "$ARMV7_SRC" "$ARMV7_APK"
+
+          for apk in "$ARM64_APK" "$ARMV7_APK"; do
+            "$APKSIGNER" sign \
+              --ks "$KEYSTORE_PATH" \
+              --ks-key-alias "upload" \
+              --ks-pass "env:STORE_PASSWORD" \
+              --key-pass "env:KEY_PASSWORD" \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              "$apk"
+            "$APKSIGNER" verify --verbose --min-sdk-version 26 --print-certs "$apk"
+          done
 
           CERT_SHA256=$("$APKSIGNER" verify --print-certs "$ARM64_APK" | grep "Signer #1 certificate SHA-256 digest:" | awk '{print $NF}')
           if [ -n "${{ secrets.EXPECTED_CERT_SHA256 }}" ] && [ "$CERT_SHA256" != "${{ secrets.EXPECTED_CERT_SHA256 }}" ]; then
@@ -128,6 +142,7 @@ jobs:
 
           SHA256_ARM64=$(sha256sum "$ARM64_APK" | awk '{print $1}')
           SHA256_ARMV7=$(sha256sum "$ARMV7_APK" | awk '{print $1}')
+          ls -lh "$ARM64_APK" "$ARMV7_APK"
           echo "arm64_apk=$ARM64_APK" >> "$GITHUB_OUTPUT"
           echo "armv7_apk=$ARMV7_APK" >> "$GITHUB_OUTPUT"
           echo "sha256_arm64=$SHA256_ARM64" >> "$GITHUB_OUTPUT"
@@ -140,6 +155,7 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add app/build.gradle.kts
           git commit -m "chore: bump SakeAura version to v${{ steps.version.outputs.name }} (${{ steps.version.outputs.code }}) [skip ci]"
+          git pull --rebase origin main || true
           git push
 
       - name: Publish GitHub Release
@@ -147,8 +163,11 @@ jobs:
         with:
           tag_name: "v${{ steps.version.outputs.name }}"
           name: "SakeAura v${{ steps.version.outputs.name }}"
+          fail_on_unmatched_files: true
           body: |
-            Automated signed release for SakeAura Browser (`com.ahsantcr.sakeaura`).
+            Automated signed release for SakeAura Browser (`com.ahsantcr.sakeaura`, Android 8.0+ / API 26+).
+            - Modern 64-bit phones: install `*-arm64-v8a.apk`
+            - Older 32-bit ARM phones: install `*-armeabi-v7a.apk`
 
             APK_VERSION_CODE=${{ steps.version.outputs.code }}
             APK_VERSION_NAME=${{ steps.version.outputs.name }}
