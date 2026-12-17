@@ -35,23 +35,55 @@ jobs:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
           if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
-            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 -d > app/google-services.json
+            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d ' \t\r\n' | base64 -d > app/google-services.json
           elif [ -n "$GOOGLE_SERVICES_JSON" ]; then
             printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
           fi
 
-      - name: Decode Canonical Release Keystore
+      - name: Decode & Validate Canonical Release Keystore
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.RELEASE_KEYSTORE_PASSWORD || secrets.STORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.RELEASE_KEY_PASSWORD || secrets.KEY_PASSWORD || secrets.RELEASE_KEYSTORE_PASSWORD || secrets.STORE_PASSWORD }}
+          DESIRED_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS || secrets.SIGNING_KEY_ALIAS }}
         run: |
           if [ -n "$RELEASE_KEYSTORE_BASE64" ]; then
-            echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
+            printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d ' \t\r\n' | base64 -d > my-upload-key.jks
             echo "KEYSTORE_PATH=$PWD/my-upload-key.jks" >> "$GITHUB_ENV"
+            KS_FILE="$PWD/my-upload-key.jks"
           elif [ -f "my-upload-key.jks" ]; then
             echo "KEYSTORE_PATH=$PWD/my-upload-key.jks" >> "$GITHUB_ENV"
+            KS_FILE="$PWD/my-upload-key.jks"
           else
-            echo "::error::Canonical release keystore missing. Configure RELEASE_KEYSTORE_BASE64 secret to prevent update signature conflicts."
+            echo "::error::Canonical release keystore missing. Add RELEASE_KEYSTORE_BASE64 (or commit my-upload-key.jks) to GitHub Secrets."
             exit 1
+          fi
+
+          if [ -z "$STORE_PASS" ]; then
+            echo "::error::Keystore password missing. Add RELEASE_KEYSTORE_PASSWORD (or STORE_PASSWORD) to GitHub Secrets."
+            exit 1
+          fi
+
+          echo "STORE_PASSWORD=$STORE_PASS" >> "$GITHUB_ENV"
+          echo "KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+
+          # Verify keystore opens and ensure alias "upload" matches app/build.gradle.kts
+          if ! keytool -list -keystore "$KS_FILE" -storepass "$STORE_PASS" >/dev/null 2>&1; then
+            echo "::error::Unable to unlock release keystore with provided STORE_PASSWORD / RELEASE_KEYSTORE_PASSWORD."
+            exit 1
+          fi
+
+          if ! keytool -list -keystore "$KS_FILE" -alias "upload" -storepass "$STORE_PASS" >/dev/null 2>&1; then
+            SRC_ALIAS="$DESIRED_ALIAS"
+            if [ -z "$SRC_ALIAS" ]; then
+              SRC_ALIAS=$(keytool -list -keystore "$KS_FILE" -storepass "$STORE_PASS" | awk -F',' '/PrivateKeyEntry/{print $1; exit}' | xargs)
+            fi
+            if [ -z "$SRC_ALIAS" ]; then
+              echo "::error::No PrivateKeyEntry found in release keystore."
+              exit 1
+            fi
+            echo "Normalizing keystore alias '$SRC_ALIAS' -> 'upload' for build compatibility."
+            keytool -changealias -alias "$SRC_ALIAS" -destalias "upload" -keystore "$KS_FILE" -storepass "$STORE_PASS" -keypass "$KEY_PASS"
           fi
 
       - name: Bump versionCode and versionName
@@ -66,11 +98,7 @@ jobs:
           echo "name=$NEXT_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Build Release APK
-        env:
-          STORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
-          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
-        run: ./gradlew assembleRelease --no-daemon
+        run: ./gradlew assembleRelease --no-daemon --stacktrace
 
       - name: Verify APK Signing Certificate & Compute SHA-256
         id: verify
