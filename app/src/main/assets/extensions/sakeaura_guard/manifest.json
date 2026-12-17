@@ -1,0 +1,29 @@
+{
+  "manifest_version": 2,
+  "name": "SakeAura Guard",
+  "version": "1.0.0",
+  "description": "Pre-network and runtime proxy, unblocker, and safety shield for SakeAura Browser.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "sakeaura_guard@ahsantcr.com"
+    }
+  },
+  "permissions": [
+    "webRequest",
+    "webRequestBlocking",
+    "<all_urls>",
+    "geckoViewAddons",
+    "nativeMessaging"
+  ],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ]
+}

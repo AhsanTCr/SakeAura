@@ -1,0 +1,6 @@
+-keepattributes SourceFile,LineNumberTable
+-keep class org.mozilla.geckoview.** { *; }
+-keep class org.mozilla.gecko.** { *; }
+-dontwarn org.mozilla.geckoview.**
+-dontwarn okhttp3.internal.platform.**
+-dontwarn okio.**

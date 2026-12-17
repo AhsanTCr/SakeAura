@@ -1,0 +1,31 @@
+<resources>
+    <string name="app_name">SakeAura</string>
+    <string name="omnibox_hint">Search safely or enter URL</string>
+    <string name="shield_active">Shield Active</string>
+    <string name="incognito_shield_active">Incognito • Shield Locked</string>
+    <string name="tab_closed_proxy">Blocked proxy tab closed</string>
+    <string name="tab_closed_safety">Unsafe destination blocked</string>
+    <string name="speed_dial_title">Speed Dial</string>
+    <string name="tabs_title">Tabs</string>
+    <string name="settings_title">Browser Settings</string>
+    <string name="downloads_title">Downloads</string>
+    <string name="history_title">History</string>
+    <string name="bookmarks_title">Bookmarks</string>
+    <string name="cd_back">Back</string>
+    <string name="cd_forward">Forward</string>
+    <string name="cd_reload">Reload</string>
+    <string name="cd_stop">Stop loading</string>
+    <string name="cd_home">Home</string>
+    <string name="cd_tabs">Open tabs switcher</string>
+    <string name="cd_menu">Browser menu</string>
+    <string name="cd_shield">Protection status</string>
+    <string name="cd_new_tab">New tab</string>
+    <string name="cd_new_incognito_tab">New incognito tab</string>
+    <string name="cd_close_tab">Close tab</string>
+    <string name="cd_bookmark">Bookmark page</string>
+    <string name="cd_clear_omnibox">Clear address bar</string>
+    <string name="cd_share">Share page</string>
+    <string name="cd_find_in_page">Find in page</string>
+    <string name="cd_desktop_site">Toggle desktop site</string>
+    <string name="cd_download_file">Download file</string>
+</resources>

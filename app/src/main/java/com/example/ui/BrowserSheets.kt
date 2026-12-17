@@ -1,0 +1,690 @@
+package com.example.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Bookmark
+import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.DesktopWindows
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.SystemUpdate
+import androidx.compose.material.icons.outlined.VerifiedUser
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.PrivacyTip
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
+import com.example.R
+import com.example.browser.BrowserTab
+import com.example.data.BookmarkEntity
+import com.example.data.BrowserPreferences
+import com.example.data.DownloadEntity
+import com.example.data.HistoryEntity
+import com.example.shield.SearchEngine
+import com.example.shield.SheildlenzPolicyBridge
+import com.example.updater.ReleaseMetadata
+import com.example.updater.UpdateState
+
+enum class ActiveSheet {
+    NONE,
+    TABS,
+    MENU,
+    BOOKMARKS,
+    HISTORY,
+    DOWNLOADS,
+    SETTINGS
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun TabsBottomSheet(
+    tabs: List<BrowserTab>,
+    activeTabId: String,
+    onSelectTab: (String) -> Unit,
+    onCloseTab: (String) -> Unit,
+    onNewTab: (Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = stringResource(R.string.tabs_title) + " (${tabs.size})",
+                    style = MaterialTheme.typography.headlineSmall
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { onNewTab(true) },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("new_incognito_tab_button")
+                    ) {
+                        Icon(Icons.Rounded.PrivacyTip, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Incognito")
+                    }
+                    Button(
+                        onClick = { onNewTab(false) },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("new_tab_button")
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("New Tab")
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "Incognito tabs enforce the exact same strict proxy, adult, gambling & SafeSearch shields.",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.secondary
+            )
+            Spacer(Modifier.height(12.dp))
+
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 380.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                items(tabs, key = { it.id }) { tab ->
+                    val isSelected = tab.id == activeTabId
+                    Card(
+                        onClick = { onSelectTab(tab.id) },
+                        shape = RoundedCornerShape(18.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (isSelected) {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                            }
+                        ),
+                        border = if (isSelected) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("tab_card_${tab.id}")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = if (tab.isIncognito) Icons.Rounded.PrivacyTip else Icons.Outlined.Shield,
+                                contentDescription = null,
+                                tint = if (tab.isIncognito) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = tab.title.ifBlank { "Speed Dial" },
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = tab.url.ifBlank { if (tab.isIncognito) "Incognito Shield Home" else "Speed Dial Workspace" },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            IconButton(
+                                onClick = { onCloseTab(tab.id) },
+                                modifier = Modifier.testTag("close_tab_${tab.id}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Close,
+                                    contentDescription = stringResource(R.string.cd_close_tab),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun BrowserMenuSheet(
+    activeTab: BrowserTab?,
+    isBookmarked: Boolean,
+    onToggleBookmark: () -> Unit,
+    onToggleDesktopMode: () -> Unit,
+    onFindInPage: () -> Unit,
+    onShare: () -> Unit,
+    onOpenBookmarks: () -> Unit,
+    onOpenHistory: () -> Unit,
+    onOpenDownloads: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                MenuQuickAction(
+                    icon = if (isBookmarked) Icons.Outlined.Bookmark else Icons.Outlined.BookmarkBorder,
+                    label = if (isBookmarked) "Saved" else "Bookmark",
+                    enabled = activeTab != null && !activeTab.isSpeedDial,
+                    modifier = Modifier.weight(1f).testTag("menu_bookmark_action"),
+                    onClick = { onToggleBookmark(); onDismiss() }
+                )
+                MenuQuickAction(
+                    icon = Icons.Outlined.DesktopWindows,
+                    label = if (activeTab?.isDesktopMode == true) "Mobile" else "Desktop",
+                    enabled = activeTab != null,
+                    modifier = Modifier.weight(1f).testTag("menu_desktop_action"),
+                    onClick = { onToggleDesktopMode(); onDismiss() }
+                )
+                MenuQuickAction(
+                    icon = Icons.Outlined.Search,
+                    label = "Find",
+                    enabled = activeTab != null && !activeTab.isSpeedDial,
+                    modifier = Modifier.weight(1f).testTag("menu_find_action"),
+                    onClick = { onFindInPage(); onDismiss() }
+                )
+                MenuQuickAction(
+                    icon = Icons.Outlined.Share,
+                    label = "Share",
+                    enabled = activeTab != null && !activeTab.isSpeedDial,
+                    modifier = Modifier.weight(1f).testTag("menu_share_action"),
+                    onClick = { onShare(); onDismiss() }
+                )
+            }
+
+            Spacer(Modifier.height(14.dp))
+            HorizontalDivider()
+            Spacer(Modifier.height(6.dp))
+
+            MenuListRow(Icons.Outlined.Bookmark, "Bookmarks & Speed Dial", "menu_open_bookmarks", onOpenBookmarks)
+            MenuListRow(Icons.Outlined.History, "Browsing History", "menu_open_history", onOpenHistory)
+            MenuListRow(Icons.Outlined.Download, "Downloads", "menu_open_downloads", onOpenDownloads)
+            MenuListRow(Icons.Outlined.Settings, "Settings & Self-Updater", "menu_open_settings", onOpenSettings)
+            Spacer(Modifier.height(12.dp))
+        }
+    }
+}
+
+@Composable
+private fun MenuQuickAction(
+    icon: ImageVector,
+    label: String,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = if (enabled) 0.7f else 0.3f),
+        modifier = modifier.heightIn(min = 64.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(vertical = 10.dp, horizontal = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            Icon(icon, contentDescription = label, modifier = Modifier.size(22.dp))
+            Spacer(Modifier.height(4.dp))
+            Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+        }
+    }
+}
+
+@Composable
+private fun MenuListRow(
+    icon: ImageVector,
+    title: String,
+    tag: String,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 12.dp)
+            .testTag(tag),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, contentDescription = null, modifier = Modifier.size(22.dp))
+        Spacer(Modifier.width(14.dp))
+        Text(title, style = MaterialTheme.typography.bodyLarge)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun BookmarksSheet(
+    bookmarks: List<BookmarkEntity>,
+    onOpenUrl: (String) -> Unit,
+    onDeleteBookmark: (Long) -> Unit,
+    onDismiss: () -> Unit
+) {
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 8.dp)
+        ) {
+            Text(stringResource(R.string.bookmarks_title), style = MaterialTheme.typography.headlineSmall)
+            Spacer(Modifier.height(12.dp))
+            if (bookmarks.isEmpty()) {
+                Text("No saved bookmarks yet.", style = MaterialTheme.typography.bodyMedium)
+            } else {
+                LazyColumn(modifier = Modifier.heightIn(max = 400.dp)) {
+                    items(bookmarks, key = { it.id }) { item ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 54.dp)
+                                .clickable { onOpenUrl(item.url); onDismiss() }
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(item.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(item.url, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            IconButton(onClick = { onDeleteBookmark(item.id) }) {
+                                Icon(Icons.Outlined.Delete, contentDescription = "Remove bookmark", modifier = Modifier.size(20.dp))
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun HistorySheet(
+    history: List<HistoryEntity>,
+    onOpenUrl: (String) -> Unit,
+    onDeleteItem: (Long) -> Unit,
+    onClearAll: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(stringResource(R.string.history_title), style = MaterialTheme.typography.headlineSmall)
+                if (history.isNotEmpty()) {
+                    TextButton(onClick = onClearAll, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text("Clear All")
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            if (history.isEmpty()) {
+                Text("No history recorded.", style = MaterialTheme.typography.bodyMedium)
+            } else {
+                LazyColumn(modifier = Modifier.heightIn(max = 400.dp)) {
+                    items(history, key = { it.id }) { entry ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 54.dp)
+                                .clickable { onOpenUrl(entry.url); onDismiss() }
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(entry.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(entry.url, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            IconButton(onClick = { onDeleteItem(entry.id) }) {
+                                Icon(Icons.Outlined.Delete, contentDescription = "Delete history entry", modifier = Modifier.size(20.dp))
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DownloadsSheet(
+    downloads: List<DownloadEntity>,
+    onOpenDownload: (DownloadEntity) -> Unit,
+    onDeleteDownload: (Long) -> Unit,
+    onDismiss: () -> Unit
+) {
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 8.dp)
+        ) {
+            Text(stringResource(R.string.downloads_title), style = MaterialTheme.typography.headlineSmall)
+            Spacer(Modifier.height(12.dp))
+            if (downloads.isEmpty()) {
+                Text("No downloads yet.", style = MaterialTheme.typography.bodyMedium)
+            } else {
+                LazyColumn(modifier = Modifier.heightIn(max = 400.dp)) {
+                    items(downloads, key = { it.id }) { dl ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 56.dp)
+                                .clickable(enabled = dl.status == "COMPLETED") { onOpenDownload(dl) }
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(dl.fileName, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                val sizeKb = dl.downloadedBytes / 1024L
+                                Text(
+                                    text = "${dl.status} • ${sizeKb} KB",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            IconButton(onClick = { onDeleteDownload(dl.id) }) {
+                                Icon(Icons.Outlined.Delete, contentDescription = "Remove download record", modifier = Modifier.size(20.dp))
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsSheet(
+    preferences: BrowserPreferences,
+    companionStatus: SheildlenzPolicyBridge.CompanionStatus,
+    updateState: UpdateState,
+    onSelectSearchEngine: (SearchEngine) -> Unit,
+    onToggleDesktopDefault: (Boolean) -> Unit,
+    onToggleAutoCheckUpdates: (Boolean) -> Unit,
+    onCheckUpdates: () -> Unit,
+    onDownloadUpdate: (ReleaseMetadata) -> Unit,
+    onInstallReadyUpdate: (UpdateState.ReadyToInstall) -> Unit,
+    onDismiss: () -> Unit
+) {
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                Text(stringResource(R.string.settings_title), style = MaterialTheme.typography.headlineSmall)
+                Text(
+                    text = "SakeAura v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) • GeckoView Engine",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            item {
+                Card(
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Text("SafeSearch Engine (Locked Active)", style = MaterialTheme.typography.titleMedium)
+                        Spacer(Modifier.height(6.dp))
+                        SearchEngine.entries.forEach { engine ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .clickable { onSelectSearchEngine(engine) },
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(
+                                    selected = preferences.searchEngine == engine,
+                                    onClick = { onSelectSearchEngine(engine) }
+                                )
+                                Text(engine.displayName, style = MaterialTheme.typography.bodyLarge)
+                            }
+                        }
+                    }
+                }
+            }
+
+            item {
+                Card(
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Desktop Mode by Default", style = MaterialTheme.typography.bodyLarge)
+                            Switch(
+                                checked = preferences.desktopModeByDefault,
+                                onCheckedChange = onToggleDesktopDefault
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Auto-check GitHub Updates", style = MaterialTheme.typography.bodyLarge)
+                            Switch(
+                                checked = preferences.autoCheckUpdates,
+                                onCheckedChange = onToggleAutoCheckUpdates
+                            )
+                        }
+                    }
+                }
+            }
+
+            item {
+                Card(
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Outlined.SystemUpdate, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            Spacer(Modifier.width(8.dp))
+                            Text("GitHub Self-Updater (Ahsantcr/sakeAura)", style = MaterialTheme.typography.titleMedium)
+                        }
+                        when (updateState) {
+                            is UpdateState.Idle -> {
+                                FilledTonalButton(
+                                    onClick = onCheckUpdates,
+                                    modifier = Modifier.heightIn(min = 48.dp).testTag("check_updates_button")
+                                ) {
+                                    Text("Check for Updates")
+                                }
+                            }
+                            is UpdateState.Checking -> {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                Text("Checking latest GitHub release...", style = MaterialTheme.typography.bodyMedium)
+                            }
+                            is UpdateState.UpToDate -> {
+                                Text(
+                                    "Up to date (v${updateState.currentVersionName} • build ${updateState.currentVersionCode})",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.secondary
+                                )
+                                OutlinedButton(onClick = onCheckUpdates, modifier = Modifier.heightIn(min = 48.dp)) {
+                                    Text("Check Again")
+                                }
+                            }
+                            is UpdateState.UpdateAvailable -> {
+                                Text(
+                                    "New version available: ${updateState.release.tagName} (code ${updateState.release.versionCode})",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Button(
+                                    onClick = { onDownloadUpdate(updateState.release) },
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) {
+                                    Text("Download & Verify APK")
+                                }
+                            }
+                            is UpdateState.Downloading -> {
+                                Text("Downloading verified APK (${updateState.progressPercent}%)", style = MaterialTheme.typography.bodyMedium)
+                                LinearProgressIndicator(
+                                    progress = { updateState.progressPercent / 100f },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                            is UpdateState.ReadyToInstall -> {
+                                Text("SHA-256 & Certificate Verified", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.secondary)
+                                Button(
+                                    onClick = { onInstallReadyUpdate(updateState) },
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) {
+                                    Text("Install SakeAura ${updateState.release.tagName}")
+                                }
+                            }
+                            is UpdateState.Installing -> {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                Text("Launching PackageInstaller...", style = MaterialTheme.typography.bodyMedium)
+                            }
+                            is UpdateState.Error -> {
+                                Text(updateState.message, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+                                OutlinedButton(onClick = onCheckUpdates, modifier = Modifier.heightIn(min = 48.dp)) {
+                                    Text("Retry Check")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            item {
+                Card(
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f))
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.VerifiedUser,
+                            contentDescription = null,
+                            tint = if (companionStatus.isSignatureTrusted) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column {
+                            Text("Companion Policy Bridge", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = when {
+                                    companionStatus.isSignatureTrusted ->
+                                        "Trusted Sheildlenz companion active (${companionStatus.syncedDomainCount} synced rules)"
+                                    companionStatus.isCompanionInstalled ->
+                                        "Companion installed (signature mismatch — running standalone shield)"
+                                    else ->
+                                        "Standalone mode (${preferences.blockedThreatCount} threats intercepted)"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+
+            item { Spacer(Modifier.height(16.dp)) }
+        }
+    }
+}

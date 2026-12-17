@@ -1,0 +1,6 @@
+{
+  "name": "SakeAura",
+  "description": "Standalone Mozilla GeckoView Android browser with multi-layer hidden-proxy blocking, SafeSearch enforcement, and verified GitHub self-updates.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
