@@ -17,6 +17,8 @@ data class BrowserPreferences(
     val searchEngine: SearchEngine = SearchEngine.GOOGLE,
     val desktopModeByDefault: Boolean = false,
     val autoCheckUpdates: Boolean = true,
+    val autoCacheRepeatVisits: Boolean = true,
+    val offlineFullBundle: Boolean = true,
     val blockedThreatCount: Int = 0
 )
 
@@ -27,7 +29,9 @@ class BrowserRepository(private val context: Context) {
             context.applicationContext,
             SakeAuraDatabase::class.java,
             "sakeaura.db"
-        ).build()
+        ).addMigrations(MIGRATION_1_2)
+            .fallbackToDestructiveMigration(false)
+            .build()
     }
 
     private val dao: BrowserDao by lazy { db.browserDao() }
@@ -36,6 +40,8 @@ class BrowserRepository(private val context: Context) {
         val SEARCH_ENGINE = stringPreferencesKey("search_engine")
         val DESKTOP_MODE = booleanPreferencesKey("desktop_mode")
         val AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
+        val AUTO_CACHE_REPEAT = booleanPreferencesKey("auto_cache_repeat_visits")
+        val OFFLINE_FULL_BUNDLE = booleanPreferencesKey("offline_full_bundle")
         val BLOCKED_COUNT = intPreferencesKey("blocked_threat_count")
     }
 
@@ -46,6 +52,8 @@ class BrowserRepository(private val context: Context) {
             searchEngine = engine,
             desktopModeByDefault = prefs[Keys.DESKTOP_MODE] ?: false,
             autoCheckUpdates = prefs[Keys.AUTO_CHECK_UPDATES] ?: true,
+            autoCacheRepeatVisits = prefs[Keys.AUTO_CACHE_REPEAT] ?: true,
+            offlineFullBundle = prefs[Keys.OFFLINE_FULL_BUNDLE] ?: true,
             blockedThreatCount = prefs[Keys.BLOCKED_COUNT] ?: 0
         )
     }
@@ -53,6 +61,7 @@ class BrowserRepository(private val context: Context) {
     val bookmarks: Flow<List<BookmarkEntity>> get() = dao.observeBookmarks()
     val history: Flow<List<HistoryEntity>> get() = dao.observeHistory()
     val downloads: Flow<List<DownloadEntity>> get() = dao.observeDownloads()
+    val offlineSites: Flow<List<OfflineSiteEntity>> get() = dao.observeOfflineSites()
 
     suspend fun ensureDefaultSpeedDials() {
         if (dao.getBookmarkCount() == 0) {
@@ -81,6 +90,14 @@ class BrowserRepository(private val context: Context) {
         context.sakeAuraPrefs.edit { it[Keys.AUTO_CHECK_UPDATES] = enabled }
     }
 
+    suspend fun setAutoCacheRepeatVisits(enabled: Boolean) {
+        context.sakeAuraPrefs.edit { it[Keys.AUTO_CACHE_REPEAT] = enabled }
+    }
+
+    suspend fun setOfflineFullBundle(enabled: Boolean) {
+        context.sakeAuraPrefs.edit { it[Keys.OFFLINE_FULL_BUNDLE] = enabled }
+    }
+
     suspend fun incrementBlockedThreatCount() {
         context.sakeAuraPrefs.edit { prefs ->
             prefs[Keys.BLOCKED_COUNT] = (prefs[Keys.BLOCKED_COUNT] ?: 0) + 1
@@ -98,7 +115,7 @@ class BrowserRepository(private val context: Context) {
     suspend fun deleteBookmark(id: Long) = dao.deleteBookmarkById(id)
 
     suspend fun addHistory(title: String, url: String) {
-        if (url.isBlank() || url.startsWith("about:") || url.startsWith("sakeaura:")) return
+        if (url.isBlank() || url.startsWith("about:") || url.startsWith("sakeaura:") || url.startsWith("file:")) return
         dao.insertHistory(HistoryEntity(title = title.ifBlank { url }, url = url))
     }
 
@@ -133,4 +150,23 @@ class BrowserRepository(private val context: Context) {
     ) = dao.updateDownloadProgress(id, downloadedBytes, totalBytes, status, localPath)
 
     suspend fun deleteDownload(id: Long) = dao.deleteDownloadById(id)
+
+    suspend fun getOfflineSite(normalizedUrl: String): OfflineSiteEntity? =
+        dao.getOfflineSite(normalizedUrl)
+
+    suspend fun getSyncableSites(): List<OfflineSiteEntity> = dao.getSyncableSites()
+
+    suspend fun upsertOfflineSite(site: OfflineSiteEntity) = dao.upsertOfflineSite(site)
+
+    suspend fun deleteOfflineSite(normalizedUrl: String) = dao.deleteOfflineSite(normalizedUrl)
+
+    suspend fun clearAllOfflineSites() = dao.clearAllOfflineSites()
+
+    suspend fun insertBookmarkIfMissing(title: String, url: String, isSpeedDial: Boolean) {
+        if (url.isBlank()) return
+        val existing = dao.getBookmarkByUrl(url)
+        if (existing == null) {
+            dao.insertBookmark(BookmarkEntity(title = title.ifBlank { url }, url = url, isSpeedDial = isSpeedDial))
+        }
+    }
 }

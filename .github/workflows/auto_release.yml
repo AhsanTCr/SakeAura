@@ -67,24 +67,41 @@ jobs:
           echo "STORE_PASSWORD=$STORE_PASS" >> "$GITHUB_ENV"
           echo "KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
 
-          # Verify keystore opens and ensure alias "upload" matches app/build.gradle.kts
-          if ! keytool -list -keystore "$KS_FILE" -storepass "$STORE_PASS" >/dev/null 2>&1; then
+          # Read-only validation: check keystore unlocks and identify alias without mutating PKCS12/JKS unexpectedly
+          KS_LIST_OUT=$(keytool -list -keystore "$KS_FILE" -storepass "$STORE_PASS" 2>&1) || {
             echo "::error::Unable to unlock release keystore with provided STORE_PASSWORD / RELEASE_KEYSTORE_PASSWORD."
             exit 1
-          fi
+          }
 
           if ! keytool -list -keystore "$KS_FILE" -alias "upload" -storepass "$STORE_PASS" >/dev/null 2>&1; then
             SRC_ALIAS="$DESIRED_ALIAS"
             if [ -z "$SRC_ALIAS" ]; then
-              SRC_ALIAS=$(keytool -list -keystore "$KS_FILE" -storepass "$STORE_PASS" | awk -F',' '/PrivateKeyEntry/{print $1; exit}' | xargs)
+              SRC_ALIAS=$(printf '%s\n' "$KS_LIST_OUT" | awk -F',' '/PrivateKeyEntry/{print $1; exit}' | xargs)
             fi
             if [ -z "$SRC_ALIAS" ]; then
               echo "::error::No PrivateKeyEntry found in release keystore."
               exit 1
             fi
             echo "Normalizing keystore alias '$SRC_ALIAS' -> 'upload' for build compatibility."
-            keytool -changealias -alias "$SRC_ALIAS" -destalias "upload" -keystore "$KS_FILE" -storepass "$STORE_PASS" -keypass "$KEY_PASS"
+            keytool -changealias -alias "$SRC_ALIAS" -destalias "upload" -keystore "$KS_FILE" -storepass "$STORE_PASS" -keypass "$KEY_PASS" || {
+              echo "::error::Failed to rename keystore alias '$SRC_ALIAS' to 'upload'. Check RELEASE_KEY_PASSWORD / KEY_PASSWORD."
+              exit 1
+            }
           fi
+
+          # Check keystore type and ensure KEY_PASSWORD is non-empty for PKCS12/JKS compatibility
+          KS_TYPE=$(printf '%s\n' "$KS_LIST_OUT" | awk -F':' '/Keystore type:/{print $2; exit}' | xargs)
+          echo "Validated release keystore (type=${KS_TYPE:-unknown}, alias=upload)."
+          if [ -z "$KEY_PASS" ]; then
+            KEY_PASS="$STORE_PASS"
+            echo "KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+          fi
+          if [ "$KS_TYPE" = "PKCS12" ] && [ "$KEY_PASS" != "$STORE_PASS" ]; then
+            echo "::warning::PKCS12 keystores normally require KEY_PASSWORD == STORE_PASSWORD; using STORE_PASSWORD if key unlock differs."
+          fi
+
+      - name: Check runner disk space
+        run: df -h
 
       - name: Bump versionCode and versionName
         id: version
@@ -98,10 +115,23 @@ jobs:
           echo "name=$NEXT_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Build Split Release APKs (arm64-v8a & armeabi-v7a)
-        run: ./gradlew assembleRelease -PenableAbiSplits=true --no-daemon --stacktrace
+        env:
+          KEYSTORE_PATH: ${{ env.KEYSTORE_PATH }}
+          STORE_PASSWORD: ${{ env.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ env.KEY_PASSWORD }}
+        run: |
+          ./gradlew assembleRelease \
+            -PenableAbiSplits=true \
+            --no-daemon \
+            --max-workers=2 \
+            --stacktrace
 
       - name: Align, Sign (v1/v2/v3) & Verify Release APKs
         id: verify
+        env:
+          KEYSTORE_PATH: ${{ env.KEYSTORE_PATH }}
+          STORE_PASSWORD: ${{ env.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ env.KEY_PASSWORD }}
         run: |
           ARM64_SRC=$(find app/build/outputs/apk/release -name "*arm64-v8a*.apk" | head -n 1)
           ARMV7_SRC=$(find app/build/outputs/apk/release -name "*armeabi-v7a*.apk" | head -n 1)
@@ -131,7 +161,7 @@ jobs:
               --v2-signing-enabled true \
               --v3-signing-enabled true \
               "$apk"
-            "$APKSIGNER" verify --verbose --min-sdk-version 26 --print-certs "$apk"
+            "$APKSIGNER" verify --verbose --min-sdk-version 24 --print-certs "$apk"
           done
 
           CERT_SHA256=$("$APKSIGNER" verify --print-certs "$ARM64_APK" | grep "Signer #1 certificate SHA-256 digest:" | awk '{print $NF}')
@@ -165,9 +195,9 @@ jobs:
           name: "SakeAura v${{ steps.version.outputs.name }}"
           fail_on_unmatched_files: true
           body: |
-            Automated signed release for SakeAura Browser (`com.ahsantcr.sakeaura`, Android 8.0+ / API 26+).
+            Automated signed release for SakeAura Browser (`com.ahsantcr.sakeaura`, Android 7.0+ / API 24+).
             - Modern 64-bit phones: install `*-arm64-v8a.apk`
-            - Older 32-bit ARM phones: install `*-armeabi-v7a.apk`
+            - Older 32-bit ARM / Android 7.1 phones: install `*-armeabi-v7a.apk`
 
             APK_VERSION_CODE=${{ steps.version.outputs.code }}
             APK_VERSION_NAME=${{ steps.version.outputs.name }}

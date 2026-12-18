@@ -1,18 +1,32 @@
 package com.example.data
 
+import android.Manifest
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.util.Base64
 import android.webkit.MimeTypeMap
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import com.example.shield.ProxyAndSafetyDetector
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.mozilla.geckoview.WebResponse
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 class BrowserDownloader(
@@ -21,16 +35,29 @@ class BrowserDownloader(
     private val scope: CoroutineScope
 ) {
     private val client = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 
-    fun enqueueExternalResponse(response: WebResponse, onStarted: (String) -> Unit) {
+    fun enqueueExternalResponse(
+        response: WebResponse,
+        pageReferer: String? = null,
+        extraBlockedDomains: Set<String> = emptySet(),
+        onStarted: (String) -> Unit,
+        onCompleted: (fileName: String, success: Boolean, errorMsg: String?) -> Unit = { _, _, _ -> }
+    ) {
         val url = response.uri
+        if (!url.startsWith("data:", ignoreCase = true) &&
+            ProxyAndSafetyDetector.evaluateUrl(url, extraBlockedDomains).isBlocked
+        ) {
+            onCompleted("Blocked", false, "Unsafe download blocked by SakeAura shield.")
+            return
+        }
+
         val contentType = response.headers["content-type"]
             ?: response.headers["Content-Type"]
-            ?: "application/octet-stream"
+            ?: inferMimeFromUrl(url)
         val disposition = response.headers["content-disposition"]
             ?: response.headers["Content-Disposition"]
             ?: ""
@@ -41,104 +68,353 @@ class BrowserDownloader(
         onStarted(fileName)
 
         scope.launch(Dispatchers.IO) {
-            val downloadsDir = File(context.filesDir, "downloads").apply { mkdirs() }
-            val destFile = uniqueFile(downloadsDir, fileName)
-            val recordId = repository.createDownloadRecord(
-                fileName = destFile.name,
-                sourceUrl = url,
-                localPath = destFile.absolutePath,
-                mimeType = contentType,
-                totalBytes = contentLength
+            executeDownload(
+                url = url,
+                fileName = fileName,
+                contentType = contentType,
+                contentLength = contentLength,
+                pageReferer = pageReferer,
+                initialStream = response.body,
+                onCompleted = onCompleted
             )
+        }
+    }
 
-            val streamResult = runCatching {
-                val bodyStream = response.body
-                if (bodyStream != null) {
-                    FileOutputStream(destFile).use { out ->
-                        bodyStream.use { input ->
-                            val buf = ByteArray(16 * 1024)
-                            var written = 0L
-                            var lastUpdate = 0L
-                            while (true) {
-                                val read = input.read(buf)
-                                if (read == -1) break
-                                out.write(buf, 0, read)
-                                written += read
-                                if (written - lastUpdate >= 64 * 1024) {
-                                    lastUpdate = written
-                                    repository.updateDownload(recordId, written, contentLength, "DOWNLOADING", destFile.absolutePath)
-                                }
-                            }
-                            out.flush()
-                            repository.updateDownload(recordId, written, if (contentLength > 0) contentLength else written, "COMPLETED", destFile.absolutePath)
-                        }
-                    }
-                } else {
-                    downloadViaOkHttp(url, destFile, recordId)
+    fun downloadUrl(
+        url: String,
+        mimeTypeHint: String? = null,
+        pageReferer: String? = null,
+        extraBlockedDomains: Set<String> = emptySet(),
+        onStarted: (String) -> Unit,
+        onCompleted: (fileName: String, success: Boolean, errorMsg: String?) -> Unit = { _, _, _ -> }
+    ) {
+        val trimmed = url.trim()
+        if (trimmed.isBlank()) return
+        if (!trimmed.startsWith("data:", ignoreCase = true) &&
+            ProxyAndSafetyDetector.evaluateUrl(trimmed, extraBlockedDomains).isBlocked
+        ) {
+            onCompleted("Blocked", false, "Unsafe download blocked by SakeAura shield.")
+            return
+        }
+
+        val mimeType = mimeTypeHint?.takeIf { it.isNotBlank() } ?: inferMimeFromUrl(trimmed)
+        val fileName = deriveFileName(trimmed, "", mimeType)
+        onStarted(fileName)
+
+        scope.launch(Dispatchers.IO) {
+            executeDownload(
+                url = trimmed,
+                fileName = fileName,
+                contentType = mimeType,
+                contentLength = -1L,
+                pageReferer = pageReferer,
+                initialStream = null,
+                onCompleted = onCompleted
+            )
+        }
+    }
+
+    private suspend fun executeDownload(
+        url: String,
+        fileName: String,
+        contentType: String,
+        contentLength: Long,
+        pageReferer: String?,
+        initialStream: InputStream?,
+        onCompleted: (String, Boolean, String?) -> Unit
+    ) {
+        val target = createDownloadTarget(fileName, contentType)
+        val recordId = repository.createDownloadRecord(
+            fileName = target.displayName,
+            sourceUrl = url.take(512),
+            localPath = target.recordPath,
+            mimeType = contentType,
+            totalBytes = contentLength
+        )
+
+        var succeeded = false
+        var errorMsg: String? = null
+
+        if (url.startsWith("data:", ignoreCase = true)) {
+            val dataResult = runCatching {
+                val bytes = decodeDataUri(url) ?: error("Invalid data URI")
+                copyStreamToTarget(
+                    input = ByteArrayInputStream(bytes),
+                    target = target,
+                    recordId = recordId,
+                    totalBytes = bytes.size.toLong(),
+                    mimeType = contentType
+                )
+            }
+            succeeded = dataResult.isSuccess
+            errorMsg = dataResult.exceptionOrNull()?.message
+        } else {
+            if (initialStream != null) {
+                val streamResult = runCatching {
+                    val written = copyStreamToTarget(
+                        input = initialStream,
+                        target = target,
+                        recordId = recordId,
+                        totalBytes = contentLength,
+                        mimeType = contentType
+                    )
+                    if (written <= 0L) error("Empty response stream")
                 }
+                succeeded = streamResult.isSuccess
+                errorMsg = streamResult.exceptionOrNull()?.message
             }
 
-            if (streamResult.isFailure) {
-                runCatching { downloadViaOkHttp(url, destFile, recordId) }.onFailure {
-                    repository.updateDownload(recordId, destFile.length(), contentLength, "FAILED", destFile.absolutePath)
+            if (!succeeded && (url.startsWith("http://", true) || url.startsWith("https://", true))) {
+                val httpResult = runCatching {
+                    downloadViaOkHttp(
+                        url = url,
+                        target = target,
+                        recordId = recordId,
+                        pageReferer = pageReferer,
+                        fallbackMimeType = contentType
+                    )
                 }
+                succeeded = httpResult.isSuccess
+                if (!succeeded) {
+                    errorMsg = httpResult.exceptionOrNull()?.message ?: errorMsg
+                }
+            }
+        }
+
+        if (!succeeded) {
+            cleanupFailedTarget(target)
+            repository.updateDownload(recordId, 0L, contentLength, "FAILED", target.recordPath)
+            onCompleted(target.displayName, false, errorMsg ?: "Download failed.")
+        } else {
+            onCompleted(target.displayName, true, null)
+        }
+    }
+
+    private suspend fun downloadViaOkHttp(
+        url: String,
+        target: DownloadTarget,
+        recordId: Long,
+        pageReferer: String?,
+        fallbackMimeType: String
+    ) {
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Android 14; Mobile; rv:143.0) Gecko/143.0 Firefox/143.0"
+            )
+            .header("Accept", "*/*")
+        if (!pageReferer.isNullOrBlank() && pageReferer.startsWith("http", ignoreCase = true)) {
+            reqBuilder.header("Referer", pageReferer)
+        }
+
+        client.newCall(reqBuilder.build()).execute().use { resp ->
+            if (!resp.isSuccessful) error("HTTP ${resp.code}")
+            val body = resp.body ?: error("Empty download body")
+            val total = body.contentLength()
+            val resolvedMime = resp.header("Content-Type")
+                ?.substringBefore(';')
+                ?.takeIf { it.isNotBlank() }
+                ?: fallbackMimeType
+
+            copyStreamToTarget(
+                input = body.byteStream(),
+                target = target,
+                recordId = recordId,
+                totalBytes = total,
+                mimeType = resolvedMime
+            )
+        }
+    }
+
+    private suspend fun copyStreamToTarget(
+        input: InputStream,
+        target: DownloadTarget,
+        recordId: Long,
+        totalBytes: Long,
+        mimeType: String
+    ): Long {
+        var written = 0L
+        target.openOutputStream().use { out ->
+            input.use { stream ->
+                val buf = ByteArray(16 * 1024)
+                var lastUpdate = 0L
+                while (true) {
+                    val read = stream.read(buf)
+                    if (read == -1) break
+                    out.write(buf, 0, read)
+                    written += read
+                    if (written - lastUpdate >= 64 * 1024) {
+                        lastUpdate = written
+                        repository.updateDownload(
+                            id = recordId,
+                            downloadedBytes = written,
+                            totalBytes = totalBytes,
+                            status = "DOWNLOADING",
+                            localPath = target.recordPath
+                        )
+                    }
+                }
+                out.flush()
+            }
+        }
+        finalizeDownloadTarget(target, mimeType)
+        repository.updateDownload(
+            id = recordId,
+            downloadedBytes = written,
+            totalBytes = if (totalBytes > 0) totalBytes else written,
+            status = "COMPLETED",
+            localPath = target.recordPath
+        )
+        return written
+    }
+
+    private fun createDownloadTarget(fileName: String, mimeType: String): DownloadTarget {
+        val cleanMime = mimeType.substringBefore(';').ifBlank { "application/octet-stream" }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, cleanMime)
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/SakeAura")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val uri = runCatching {
+                resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            }.getOrNull()
+            if (uri != null) {
+                return DownloadTarget(
+                    displayName = fileName,
+                    recordPath = uri.toString(),
+                    mediaStoreUri = uri,
+                    file = null
+                )
+            }
+        }
+
+        val hasLegacyWrite = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+            PackageManager.PERMISSION_GRANTED
+
+        val dir = if (hasLegacyWrite) {
+            val publicDir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "SakeAura"
+            )
+            if (publicDir.exists() || publicDir.mkdirs()) {
+                publicDir
+            } else {
+                context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                    ?: File(context.filesDir, "downloads").apply { mkdirs() }
+            }
+        } else {
+            (context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                ?: File(context.filesDir, "downloads")).apply { mkdirs() }
+        }
+
+        val destFile = uniqueFile(dir, fileName)
+        return DownloadTarget(
+            displayName = destFile.name,
+            recordPath = destFile.absolutePath,
+            mediaStoreUri = null,
+            file = destFile
+        )
+    }
+
+    private fun finalizeDownloadTarget(target: DownloadTarget, mimeType: String) {
+        if (target.mediaStoreUri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val update = ContentValues().apply {
+                put(MediaStore.Downloads.IS_PENDING, 0)
+            }
+            runCatching {
+                context.contentResolver.update(target.mediaStoreUri, update, null, null)
+            }
+        } else if (target.file != null) {
+            runCatching {
+                MediaScannerConnection.scanFile(
+                    context,
+                    arrayOf(target.file.absolutePath),
+                    arrayOf(mimeType),
+                    null
+                )
             }
         }
     }
 
-    private fun downloadViaOkHttp(url: String, destFile: File, recordId: Long) {
-        val req = Request.Builder().url(url).build()
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) error("HTTP ${resp.code}")
-            val body = resp.body ?: error("Empty body")
-            val total = body.contentLength()
-            FileOutputStream(destFile).use { out ->
-                body.byteStream().use { input ->
-                    val buf = ByteArray(16 * 1024)
-                    var written = 0L
-                    var lastUpdate = 0L
-                    while (true) {
-                        val read = input.read(buf)
-                        if (read == -1) break
-                        out.write(buf, 0, read)
-                        written += read
-                        if (written - lastUpdate >= 64 * 1024) {
-                            lastUpdate = written
-                            kotlinx.coroutines.runBlocking {
-                                repository.updateDownload(recordId, written, total, "DOWNLOADING", destFile.absolutePath)
-                            }
-                        }
-                    }
-                    out.flush()
-                    kotlinx.coroutines.runBlocking {
-                        repository.updateDownload(recordId, written, if (total > 0) total else written, "COMPLETED", destFile.absolutePath)
-                    }
-                }
-            }
+    private fun cleanupFailedTarget(target: DownloadTarget) {
+        if (target.mediaStoreUri != null) {
+            runCatching { context.contentResolver.delete(target.mediaStoreUri, null, null) }
         }
+        target.file?.let { f -> runCatching { if (f.exists()) f.delete() } }
     }
 
     fun openDownloadedFile(download: DownloadEntity): Result<Unit> = runCatching {
-        val file = File(download.localPath)
-        if (!file.exists()) error("File no longer exists on disk.")
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
         val mime = download.mimeType.substringBefore(';').ifBlank { "*/*" }
+        val uri: Uri = if (download.localPath.startsWith("content://")) {
+            Uri.parse(download.localPath)
+        } else {
+            val file = File(download.localPath)
+            if (!file.exists()) error("File no longer exists on disk.")
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        }
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, mime)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        context.startActivity(intent)
+        val resolved = intent.resolveActivity(context.packageManager)
+        if (resolved != null) {
+            context.startActivity(intent)
+        } else {
+            val fallback = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "*/*")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val chooser = Intent.createChooser(fallback, "Open ${download.fileName}").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(chooser)
+        }
+    }
+
+    private fun decodeDataUri(dataUri: String): ByteArray? {
+        val commaIndex = dataUri.indexOf(',')
+        if (commaIndex == -1) return null
+        val header = dataUri.substring(5, commaIndex)
+        val dataPart = dataUri.substring(commaIndex + 1)
+        return if (header.contains(";base64", ignoreCase = true)) {
+            runCatching { Base64.decode(dataPart, Base64.DEFAULT) }.getOrNull()
+        } else {
+            Uri.decode(dataPart).toByteArray(Charsets.UTF_8)
+        }
+    }
+
+    private fun inferMimeFromUrl(url: String): String {
+        if (url.startsWith("data:", ignoreCase = true)) {
+            return url.substringAfter("data:").substringBefore(';').substringBefore(',')
+                .ifBlank { "application/octet-stream" }
+        }
+        val ext = MimeTypeMap.getFileExtensionFromUrl(url)
+            ?.lowercase(Locale.US)
+            .orEmpty()
+        return if (ext.isNotBlank()) {
+            MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+        } else {
+            "application/octet-stream"
+        }
     }
 
     private fun deriveFileName(url: String, disposition: String, mimeType: String): String {
         val dispMatch = Regex("""filename\*?=(?:UTF-8''|")?([^";\r\n]+)""", RegexOption.IGNORE_CASE)
             .find(disposition)
         val fromDisposition = dispMatch?.groupValues?.get(1)?.trim()?.trim('"')
-        if (!fromDisposition.isNullOrBlank()) return sanitizeFileName(fromDisposition)
+        if (!fromDisposition.isNullOrBlank()) return sanitizeFileName(Uri.decode(fromDisposition))
 
-        val lastSegment = runCatching { Uri.parse(url).lastPathSegment }.getOrNull()
-        if (!lastSegment.isNullOrBlank() && lastSegment.contains('.')) {
-            return sanitizeFileName(lastSegment)
+        if (!url.startsWith("data:", ignoreCase = true)) {
+            val lastSegment = runCatching { Uri.parse(url).lastPathSegment }.getOrNull()
+            if (!lastSegment.isNullOrBlank() && lastSegment.contains('.')) {
+                return sanitizeFileName(lastSegment)
+            }
         }
 
         val ext = MimeTypeMap.getSingleton()
@@ -163,5 +439,21 @@ class BrowserDownloader(
             idx++
         }
         return candidate
+    }
+
+    private inner class DownloadTarget(
+        val displayName: String,
+        val recordPath: String,
+        val mediaStoreUri: Uri?,
+        val file: File?
+    ) {
+        fun openOutputStream(): OutputStream {
+            return if (mediaStoreUri != null) {
+                context.contentResolver.openOutputStream(mediaStoreUri)
+                    ?: error("Unable to open Downloads destination.")
+            } else {
+                FileOutputStream(requireNotNull(file))
+            }
+        }
     }
 }

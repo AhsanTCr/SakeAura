@@ -8,6 +8,8 @@ import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "bookmarks")
@@ -40,6 +42,19 @@ data class DownloadEntity(
     val createdAt: Long = System.currentTimeMillis()
 )
 
+@Entity(tableName = "offline_sites")
+data class OfflineSiteEntity(
+    @PrimaryKey val normalizedUrl: String,
+    val host: String,
+    val title: String,
+    val localHtmlPath: String,
+    val visitCount: Int = 1,
+    val isPinnedOffline: Boolean = false,
+    val lastSyncedAt: Long = System.currentTimeMillis(),
+    val sizeBytes: Long = 0L,
+    val contentHash: String = ""
+)
+
 @Dao
 interface BrowserDao {
     @Query("SELECT * FROM bookmarks ORDER BY isSpeedDial DESC, createdAt DESC")
@@ -56,6 +71,9 @@ interface BrowserDao {
 
     @Query("DELETE FROM bookmarks WHERE id = :id")
     suspend fun deleteBookmarkById(id: Long)
+
+    @Query("SELECT * FROM bookmarks WHERE url = :url LIMIT 1")
+    suspend fun getBookmarkByUrl(url: String): BookmarkEntity?
 
     @Query("DELETE FROM bookmarks WHERE url = :url")
     suspend fun deleteBookmarkByUrl(url: String)
@@ -91,11 +109,49 @@ interface BrowserDao {
 
     @Query("DELETE FROM downloads WHERE id = :id")
     suspend fun deleteDownloadById(id: Long)
+
+    @Query("SELECT * FROM offline_sites ORDER BY isPinnedOffline DESC, visitCount DESC, lastSyncedAt DESC")
+    fun observeOfflineSites(): Flow<List<OfflineSiteEntity>>
+
+    @Query("SELECT * FROM offline_sites WHERE normalizedUrl = :normalizedUrl LIMIT 1")
+    suspend fun getOfflineSite(normalizedUrl: String): OfflineSiteEntity?
+
+    @Query("SELECT * FROM offline_sites WHERE isPinnedOffline = 1 OR visitCount >= 2 ORDER BY lastSyncedAt DESC")
+    suspend fun getSyncableSites(): List<OfflineSiteEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertOfflineSite(site: OfflineSiteEntity)
+
+    @Query("DELETE FROM offline_sites WHERE normalizedUrl = :normalizedUrl")
+    suspend fun deleteOfflineSite(normalizedUrl: String)
+
+    @Query("DELETE FROM offline_sites")
+    suspend fun clearAllOfflineSites()
+}
+
+val MIGRATION_1_2 = object : Migration(1, 2) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS offline_sites (
+                normalizedUrl TEXT NOT NULL PRIMARY KEY,
+                host TEXT NOT NULL,
+                title TEXT NOT NULL,
+                localHtmlPath TEXT NOT NULL,
+                visitCount INTEGER NOT NULL,
+                isPinnedOffline INTEGER NOT NULL,
+                lastSyncedAt INTEGER NOT NULL,
+                sizeBytes INTEGER NOT NULL,
+                contentHash TEXT NOT NULL
+            )
+            """.trimIndent()
+        )
+    }
 }
 
 @Database(
-    entities = [BookmarkEntity::class, HistoryEntity::class, DownloadEntity::class],
-    version = 1,
+    entities = [BookmarkEntity::class, HistoryEntity::class, DownloadEntity::class, OfflineSiteEntity::class],
+    version = 2,
     exportSchema = false
 )
 abstract class SakeAuraDatabase : RoomDatabase() {

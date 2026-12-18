@@ -48,6 +48,42 @@ const DOH_ENDPOINTS = [
   "dns.nextdns.io", "doh.cleanbrowsing.org"
 ];
 
+const ADULT_HOST_KEYWORDS = [
+  "undress", "nudify", "nudifier", "deepnude", "clothoff", "clothes-off",
+  "clothremover", "clothesremover", "nudeai", "ainude", "fakenude",
+  "soulgen", "pornpen", "pornworks", "porngen", "spicychat", "crushon",
+  "candy.ai", "candyai", "seduced.ai", "seducedai", "dreamgf", "muah.ai",
+  "pornhub", "xvideos", "xnxx", "xhamster", "redtube", "youporn",
+  "chaturbate", "onlyfans", "spankbang", "brazzers", "rule34",
+  "nhentai", "hanime", "hentai", "erome", "cam4", "bongacams",
+  "stripchat", "livejasmin", "myfreecams", "eporner", "fapello",
+  "coomer", "kemono", "simpcity", "camsoda", "jerkmate", "motherless",
+  "beeg", "tnaflix", "tube8", "youjizz", "drtuber", "xtube", "javhd",
+  "missav", "njav", "e-hentai", "exhentai", "gelbooru", "danbooru",
+  "porn", "xxx", "nsfw", "escort", "camgirl"
+];
+
+const SAFE_WORD_EXCLUSIONS = [
+  "sussex", "essex", "wessex", "middlesex", "laundress", "sexeducation", "headdress"
+];
+
+const STRICT_ADULT_URL_REGEX = /(?:^|[^a-z0-9])(undress(?:ing|er|app|ai|me)?|nudif(?:y|ier|ying|me)|deepnude|clothoff|cloth[-_ ]?remover|clothes[-_ ]?remover|remove[-_ ]?clothes|porn(?:hub|pen|works)?|xxx|hentai|nsfw|xvideos|xnxx|xhamster|redtube|youporn|onlyfans|chaturbate|rule34|nhentai|stripchat|bongacams|livejasmin|erome|fapello|camgirl|sex[-_ ]?cam)(?:[^a-z0-9]|$)/i;
+
+function isTrustedSearchHost(host) {
+  return host === "google.com" || host.endsWith(".google.com") ||
+    host === "duckduckgo.com" || host.endsWith(".duckduckgo.com") ||
+    host === "search.brave.com" ||
+    host === "bing.com" || host.endsWith(".bing.com");
+}
+
+function scrubSafeWords(text) {
+  let out = (text || "").toLowerCase();
+  for (const w of SAFE_WORD_EXCLUSIONS) {
+    out = out.split(w).join(" ");
+  }
+  return out;
+}
+
 function isAllowlistedHost(host) {
   return INFRA_ALLOWLIST.some((d) => host === d || host.endsWith("." + d));
 }
@@ -73,32 +109,49 @@ function hostLooksLikeProxy(host) {
 function isBlockedRequest(rawUrl) {
   try {
     const parsed = new URL(rawUrl);
+    if (parsed.protocol === "file:" || parsed.protocol === "about:") {
+      return { blocked: false, reason: null, category: null };
+    }
     const host = parsed.hostname.toLowerCase();
-    const decoded = decodeURIComponent(rawUrl).toLowerCase();
+    let decoded = rawUrl.toLowerCase();
+    try { decoded = decodeURIComponent(rawUrl).toLowerCase(); } catch (e) {}
+
     if (DOH_ENDPOINTS.some((d) => host === d || host.endsWith("." + d)) || decoded.includes("/dns-query")) {
-      return { blocked: true, reason: "DOH_BYPASS" };
+      return { blocked: true, reason: "DOH_BYPASS", category: "PROXY_REQUEST_BLOCKED" };
     }
     if (PROXY_PATH_SIGNATURES.some((sig) => decoded.includes(sig)) ||
         decoded.includes("hvtrs8:") || decoded.includes("hvtrs8/")) {
-      return { blocked: true, reason: "PROXY_PATH" };
+      return { blocked: true, reason: "PROXY_PATH", category: "PROXY_REQUEST_BLOCKED" };
     }
     if (hostLooksLikeProxy(host)) {
-      return { blocked: true, reason: "PROXY_HOST" };
+      return { blocked: true, reason: "PROXY_HOST", category: "PROXY_REQUEST_BLOCKED" };
     }
     const query = (parsed.search || "").toLowerCase();
     if (query.includes("__cpo=") || query.includes("cdurl=") || query.includes("proxy_url=")) {
-      return { blocked: true, reason: "PROXY_FORWARD" };
+      return { blocked: true, reason: "PROXY_FORWARD", category: "PROXY_REQUEST_BLOCKED" };
     }
     for (const key of ["u", "url", "target", "dest", "q"]) {
       const val = parsed.searchParams.get(key);
       if (val && (val.startsWith("aHR0c") || val.startsWith("hvtrs8"))) {
-        return { blocked: true, reason: "PROXY_ENCODED_TARGET" };
+        return { blocked: true, reason: "PROXY_ENCODED_TARGET", category: "PROXY_REQUEST_BLOCKED" };
+      }
+    }
+
+    const scrubbedUrl = scrubSafeWords(decoded);
+    if (STRICT_ADULT_URL_REGEX.test(scrubbedUrl)) {
+      return { blocked: true, reason: "ADULT_OR_NUDIFY_URL", category: "ADULT_REQUEST_BLOCKED" };
+    }
+
+    if (host && !isTrustedSearchHost(host) && !isAllowlistedHost(host)) {
+      const scrubbedHost = scrubSafeWords(host);
+      if (ADULT_HOST_KEYWORDS.some((kw) => scrubbedHost.includes(kw))) {
+        return { blocked: true, reason: "ADULT_OR_NUDIFY_HOST", category: "ADULT_REQUEST_BLOCKED" };
       }
     }
   } catch (e) {
     // ignore malformed URL
   }
-  return { blocked: false, reason: null };
+  return { blocked: false, reason: null, category: null };
 }
 
 function notifyNative(payload) {
@@ -114,7 +167,7 @@ browser.webRequest.onBeforeRequest.addListener(
     const check = isBlockedRequest(details.url);
     if (check.blocked) {
       notifyNative({
-        type: "PROXY_REQUEST_BLOCKED",
+        type: check.category || "PROXY_REQUEST_BLOCKED",
         reason: check.reason,
         url: details.url,
         resourceType: details.type
@@ -131,9 +184,15 @@ browser.webRequest.onBeforeRequest.addListener(
 );
 
 browser.runtime.onMessage.addListener((message, sender) => {
-  if (message && message.type === "PROXY_DETECTED") {
+  if (!message) return;
+  if (message.type === "PROXY_DETECTED") {
     notifyNative({
       type: "PROXY_DOM_DETECTED",
+      url: message.url || (sender && sender.url) || ""
+    });
+  } else if (message.type === "ADULT_DETECTED") {
+    notifyNative({
+      type: "ADULT_DOM_DETECTED",
       url: message.url || (sender && sender.url) || ""
     });
   }

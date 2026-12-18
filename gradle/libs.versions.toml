@@ -40,7 +40,7 @@ secretsGradlePlugin = "2.0.1"
 googleServices = "4.5.0"
 credentials = "1.5.0"
 googleid = "1.1.1"
-geckoview = "150.0.20260415192539"
+geckoview = "143.0.20251003115653"
 
 
 [libraries]

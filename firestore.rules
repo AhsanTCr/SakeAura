@@ -1,0 +1,132 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidBookmark(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.url is string && data.url.size() >= 1 && data.url.size() <= 2048 &&
+        data.speedDial is bool &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidOfflineSite(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.normalizedUrl is string && data.normalizedUrl.size() >= 1 && data.normalizedUrl.size() <= 2048 &&
+        data.host is string && data.host.size() <= 255 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.visitCount is int && data.visitCount >= 0 && data.visitCount <= 1000000 &&
+        data.pinnedOffline is bool &&
+        data.lastSyncedAtMs is int && data.lastSyncedAtMs >= 0 &&
+        data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 50000000 &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidPreferences(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.searchEngine is string && data.searchEngine in ['GOOGLE', 'DUCKDUCKGO', 'BRAVE'] &&
+        data.desktopDefault is bool &&
+        data.autoUpdates is bool &&
+        data.autoCache is bool &&
+        data.fullBundle is bool &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /users/{userId}/bookmarks/{bookmarkId} {
+      allow get: if isOwner(userId) && isValidId(bookmarkId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+        isValidId(bookmarkId) &&
+        incoming().keys().hasAll(['userId', 'title', 'url', 'speedDial', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'title', 'url', 'speedDial', 'createdAt', 'updatedAt']) &&
+        isValidBookmark(incoming(), userId);
+      allow update: if isOwner(userId) &&
+        isValidId(bookmarkId) &&
+        isValidBookmark(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'url', 'speedDial', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(bookmarkId);
+    }
+
+    match /users/{userId}/offlineSites/{siteId} {
+      allow get: if isOwner(userId) && isValidId(siteId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+        isValidId(siteId) &&
+        incoming().keys().hasAll([
+          'userId', 'normalizedUrl', 'host', 'title', 'visitCount',
+          'pinnedOffline', 'lastSyncedAtMs', 'sizeBytes', 'createdAt', 'updatedAt'
+        ]) &&
+        incoming().keys().hasOnly([
+          'userId', 'normalizedUrl', 'host', 'title', 'visitCount',
+          'pinnedOffline', 'lastSyncedAtMs', 'sizeBytes', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidOfflineSite(incoming(), userId);
+      allow update: if isOwner(userId) &&
+        isValidId(siteId) &&
+        isValidOfflineSite(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'normalizedUrl', 'host', 'title', 'visitCount',
+          'pinnedOffline', 'lastSyncedAtMs', 'sizeBytes', 'updatedAt'
+        ]);
+      allow delete: if isOwner(userId) && isValidId(siteId);
+    }
+
+    match /users/{userId}/preferences/{prefId} {
+      allow get: if isOwner(userId) && isValidId(prefId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+        isValidId(prefId) &&
+        incoming().keys().hasAll([
+          'userId', 'searchEngine', 'desktopDefault', 'autoUpdates',
+          'autoCache', 'fullBundle', 'createdAt', 'updatedAt'
+        ]) &&
+        incoming().keys().hasOnly([
+          'userId', 'searchEngine', 'desktopDefault', 'autoUpdates',
+          'autoCache', 'fullBundle', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidPreferences(incoming(), userId);
+      allow update: if isOwner(userId) &&
+        isValidId(prefId) &&
+        isValidPreferences(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'searchEngine', 'desktopDefault', 'autoUpdates',
+          'autoCache', 'fullBundle', 'updatedAt'
+        ]);
+      allow delete: if isOwner(userId) && isValidId(prefId);
+    }
+  }
+}

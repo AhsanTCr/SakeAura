@@ -28,4 +28,9 @@
     <string name="cd_find_in_page">Find in page</string>
     <string name="cd_desktop_site">Toggle desktop site</string>
     <string name="cd_download_file">Download file</string>
+    <string name="cd_download_site_offline">Download &amp; sync site offline</string>
+    <string name="cd_predownload_site">Pre-download site before loading</string>
+    <string name="cd_account_sync">Account and sync settings</string>
+    <string name="sign_in_with_google">Sign in with Google</string>
+    <string name="offline_bundle_url_hint">https://example.com</string>
 </resources>

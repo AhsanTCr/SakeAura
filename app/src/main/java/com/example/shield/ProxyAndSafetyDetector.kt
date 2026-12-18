@@ -71,10 +71,27 @@ object ProxyAndSafetyDetector {
     )
 
     private val ADULT_HOST_KEYWORDS = listOf(
+        "undress", "nudify", "nudifier", "deepnude", "clothoff", "clothes-off",
+        "clothremover", "clothesremover", "nudeai", "ainude", "fakenude",
+        "soulgen", "pornpen", "pornworks", "porngen", "spicychat", "crushon",
+        "candy.ai", "candyai", "seduced.ai", "seducedai", "dreamgf", "muah.ai",
         "pornhub", "xvideos", "xnxx", "xhamster", "redtube", "youporn",
         "chaturbate", "onlyfans", "spankbang", "brazzers", "rule34",
         "nhentai", "hanime", "hentai", "erome", "cam4", "bongacams",
-        "stripchat", "livejasmin", "myfreecams", "eporner", "porn", "xxx"
+        "stripchat", "livejasmin", "myfreecams", "eporner", "fapello",
+        "coomer", "kemono", "simpcity", "camsoda", "jerkmate", "motherless",
+        "beeg", "tnaflix", "tube8", "youjizz", "drtuber", "xtube", "javhd",
+        "missav", "njav", "e-hentai", "exhentai", "gelbooru", "danbooru",
+        "porn", "xxx", "nsfw", "escort", "camgirl"
+    )
+
+    private val SAFE_WORD_EXCLUSIONS = listOf(
+        "sussex", "essex", "wessex", "middlesex", "laundress", "sexeducation", "headdress"
+    )
+
+    private val STRICT_URL_AND_QUERY_REGEX = Regex(
+        """(?:^|[^a-z0-9])(undress(?:ing|er|app|ai|me)?|nudif(?:y|ier|ying|me)|deepnude|clothoff|cloth[-_ ]?remover|clothes[-_ ]?remover|remove[-_ ]?clothes|porn(?:hub|pen|works)?|xxx|hentai|nsfw|xvideos|xnxx|xhamster|redtube|youporn|onlyfans|chaturbate|rule34|nhentai|stripchat|bongacams|livejasmin|erome|fapello|camgirl|sex[-_ ]?cam)(?:[^a-z0-9]|$)""",
+        RegexOption.IGNORE_CASE
     )
 
     private val GAMBLING_HOST_KEYWORDS = listOf(
@@ -166,7 +183,8 @@ object ProxyAndSafetyDetector {
         val trimmed = rawUrl.trim()
         if (trimmed.isBlank() ||
             trimmed.startsWith("about:", ignoreCase = true) ||
-            trimmed.startsWith("sakeaura:", ignoreCase = true)
+            trimmed.startsWith("sakeaura:", ignoreCase = true) ||
+            trimmed.startsWith("file:", ignoreCase = true)
         ) {
             return SafetyCheckResult(isBlocked = false)
         }
@@ -175,6 +193,7 @@ object ProxyAndSafetyDetector {
             ?: return SafetyCheckResult(isBlocked = false)
         val host = uri.host.orEmpty().lowercase(Locale.US).removeSuffix(".")
         val decoded = runCatching { Uri.decode(trimmed) }.getOrDefault(trimmed).lowercase(Locale.US)
+        val scrubbedForSafeWords = SAFE_WORD_EXCLUSIONS.fold(decoded) { acc, safe -> acc.replace(safe, " ") }
 
         // 1. DNS-over-HTTPS evasion check
         if (DOH_ENDPOINTS.any { host == it || host.endsWith(".$it") } ||
@@ -235,10 +254,19 @@ object ProxyAndSafetyDetector {
             return SafetyCheckResult(true, BlockCategory.ADULT_CONTENT, host)
         }
 
-        // 6. Adult & gambling host enforcement (Regular + Incognito identically)
+        // 6. Strict nudify / undress / explicit path & search query enforcement (even on search engines & app mirrors)
+        if (STRICT_URL_AND_QUERY_REGEX.containsMatchIn(scrubbedForSafeWords)) {
+            return SafetyCheckResult(true, BlockCategory.ADULT_CONTENT, host.ifBlank { "restricted-query" })
+        }
+
+        // 7. Adult, nudify & gambling host enforcement (Regular + Incognito identically)
         if (host.isNotBlank() && !isTrustedSearchEngine(host)) {
+            val hostScrubbed = SAFE_WORD_EXCLUSIONS.fold(host) { acc, safe -> acc.replace(safe, " ") }
             val matchedAdult = ADULT_HOST_KEYWORDS.firstOrNull { kw ->
-                host == "$kw.com" || host.contains(".$kw.") || host.startsWith("$kw.") || host.contains(kw)
+                hostScrubbed == "$kw.com" ||
+                    hostScrubbed.contains(".$kw.") ||
+                    hostScrubbed.startsWith("$kw.") ||
+                    hostScrubbed.contains(kw)
             }
             if (matchedAdult != null) {
                 return SafetyCheckResult(true, BlockCategory.ADULT_CONTENT, host)

@@ -1,0 +1,165 @@
+{
+  "entities": {
+    "SyncedBookmark": {
+      "title": "SyncedBookmark",
+      "description": "A user-scoped bookmark synced across SakeAura devices via Chrome-like Google Sign-In.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning user."
+        },
+        "title": {
+          "type": "string",
+          "description": "Display title of the bookmarked page."
+        },
+        "url": {
+          "type": "string",
+          "description": "Target HTTP or HTTPS URL."
+        },
+        "speedDial": {
+          "type": "boolean",
+          "description": "Whether the bookmark appears on the Speed Dial home grid."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on create/update."
+        }
+      },
+      "required": ["userId", "title", "url", "speedDial", "createdAt", "updatedAt"]
+    },
+    "SyncedOfflineSite": {
+      "title": "SyncedOfflineSite",
+      "description": "Metadata for an offline-cached site synced for fast re-download across devices.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning user."
+        },
+        "normalizedUrl": {
+          "type": "string",
+          "description": "Canonical normalized URL without fragment."
+        },
+        "host": {
+          "type": "string",
+          "description": "Domain host of the site."
+        },
+        "title": {
+          "type": "string",
+          "description": "Resolved page title."
+        },
+        "visitCount": {
+          "type": "integer",
+          "description": "Recorded visit count for repeat-visit caching."
+        },
+        "pinnedOffline": {
+          "type": "boolean",
+          "description": "Whether the user explicitly pinned this site for offline bundling."
+        },
+        "lastSyncedAtMs": {
+          "type": "integer",
+          "description": "Epoch milliseconds when the local bundle was last refreshed."
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "description": "Size of the cached offline bundle in bytes."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on create/update."
+        }
+      },
+      "required": [
+        "userId",
+        "normalizedUrl",
+        "host",
+        "title",
+        "visitCount",
+        "pinnedOffline",
+        "lastSyncedAtMs",
+        "sizeBytes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SyncedPreferences": {
+      "title": "SyncedPreferences",
+      "description": "Per-user SakeAura browser preferences synced across signed-in devices.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning user."
+        },
+        "searchEngine": {
+          "type": "string",
+          "enum": ["GOOGLE", "DUCKDUCKGO", "BRAVE"],
+          "description": "Selected SafeSearch engine."
+        },
+        "desktopDefault": {
+          "type": "boolean",
+          "description": "Whether new tabs request desktop sites by default."
+        },
+        "autoUpdates": {
+          "type": "boolean",
+          "description": "Whether GitHub release update checks run automatically."
+        },
+        "autoCache": {
+          "type": "boolean",
+          "description": "Whether repeat-visited pages auto-cache for instant loading."
+        },
+        "fullBundle": {
+          "type": "boolean",
+          "description": "Whether offline downloads inline stylesheets, images, and icons."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on create/update."
+        }
+      },
+      "required": [
+        "userId",
+        "searchEngine",
+        "desktopDefault",
+        "autoUpdates",
+        "autoCache",
+        "fullBundle",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/bookmarks/{bookmarkId}": {
+      "schema": { "$ref": "#/entities/SyncedBookmark" },
+      "description": "User-scoped bookmarks and Speed Dial shortcuts."
+    },
+    "/users/{userId}/offlineSites/{siteId}": {
+      "schema": { "$ref": "#/entities/SyncedOfflineSite" },
+      "description": "User-scoped list of offline-cached and pinned sites."
+    },
+    "/users/{userId}/preferences/{prefId}": {
+      "schema": { "$ref": "#/entities/SyncedPreferences" },
+      "description": "User-scoped browser preferences (uses document ID 'default')."
+    }
+  }
+}

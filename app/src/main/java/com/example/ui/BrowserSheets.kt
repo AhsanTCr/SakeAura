@@ -3,7 +3,6 @@ package com.example.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -18,17 +17,22 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
+import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.Bookmark
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.DesktopWindows
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.DownloadForOffline
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material.icons.rounded.Add
@@ -38,6 +42,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -51,6 +56,10 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -61,15 +70,21 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
 import com.example.R
+import com.example.auth.AccountAuthUiState
 import com.example.browser.BrowserTab
+import com.example.browser.OfflineBundleProgress
+import com.example.browser.PendingContextElement
 import com.example.data.BookmarkEntity
 import com.example.data.BrowserPreferences
 import com.example.data.DownloadEntity
 import com.example.data.HistoryEntity
+import com.example.data.OfflineSiteEntity
 import com.example.shield.SearchEngine
 import com.example.shield.SheildlenzPolicyBridge
 import com.example.updater.ReleaseMetadata
 import com.example.updater.UpdateState
+import java.text.DateFormat
+import java.util.Date
 
 enum class ActiveSheet {
     NONE,
@@ -133,7 +148,7 @@ fun TabsBottomSheet(
 
             Spacer(Modifier.height(8.dp))
             Text(
-                text = "Incognito tabs enforce the exact same strict proxy, adult, gambling & SafeSearch shields.",
+                text = "Incognito tabs enforce the exact same strict proxy, nudify, adult, gambling & SafeSearch shields.",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.secondary
             )
@@ -213,8 +228,10 @@ fun TabsBottomSheet(
 @Composable
 fun BrowserMenuSheet(
     activeTab: BrowserTab?,
+    accountState: AccountAuthUiState,
     isBookmarked: Boolean,
     onToggleBookmark: () -> Unit,
+    onSaveSiteOffline: () -> Unit,
     onToggleDesktopMode: () -> Unit,
     onFindInPage: () -> Unit,
     onShare: () -> Unit,
@@ -231,9 +248,55 @@ fun BrowserMenuSheet(
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 8.dp)
         ) {
+            Surface(
+                onClick = onOpenSettings,
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 56.dp)
+                    .testTag("menu_account_card")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.AccountCircle,
+                        contentDescription = null,
+                        tint = if (accountState.user != null) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(28.dp)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = accountState.user?.displayName ?: "Sign in to SakeAura",
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = accountState.user?.email?.takeIf { it.isNotBlank() }
+                                ?: "Sync bookmarks & offline sites with Google",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Text(
+                        text = if (accountState.user != null) "Sync" else "Sign in",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 MenuQuickAction(
                     icon = if (isBookmarked) Icons.Outlined.Bookmark else Icons.Outlined.BookmarkBorder,
@@ -241,6 +304,13 @@ fun BrowserMenuSheet(
                     enabled = activeTab != null && !activeTab.isSpeedDial,
                     modifier = Modifier.weight(1f).testTag("menu_bookmark_action"),
                     onClick = { onToggleBookmark(); onDismiss() }
+                )
+                MenuQuickAction(
+                    icon = Icons.Outlined.DownloadForOffline,
+                    label = "Save Site",
+                    enabled = activeTab != null && !activeTab.isSpeedDial,
+                    modifier = Modifier.weight(1f).testTag("menu_save_offline_action"),
+                    onClick = { onSaveSiteOffline(); onDismiss() }
                 )
                 MenuQuickAction(
                     icon = Icons.Outlined.DesktopWindows,
@@ -271,7 +341,7 @@ fun BrowserMenuSheet(
 
             MenuListRow(Icons.Outlined.Bookmark, "Bookmarks & Speed Dial", "menu_open_bookmarks", onOpenBookmarks)
             MenuListRow(Icons.Outlined.History, "Browsing History", "menu_open_history", onOpenHistory)
-            MenuListRow(Icons.Outlined.Download, "Downloads", "menu_open_downloads", onOpenDownloads)
+            MenuListRow(Icons.Outlined.Download, "Downloads & Offline Sites", "menu_open_downloads", onOpenDownloads)
             MenuListRow(Icons.Outlined.Settings, "Settings & Self-Updater", "menu_open_settings", onOpenSettings)
             Spacer(Modifier.height(12.dp))
         }
@@ -294,13 +364,13 @@ private fun MenuQuickAction(
         modifier = modifier.heightIn(min = 64.dp)
     ) {
         Column(
-            modifier = Modifier.padding(vertical = 10.dp, horizontal = 6.dp),
+            modifier = Modifier.padding(vertical = 10.dp, horizontal = 4.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
             Icon(icon, contentDescription = label, modifier = Modifier.size(22.dp))
             Spacer(Modifier.height(4.dp))
-            Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+            Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -329,9 +399,107 @@ private fun MenuListRow(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
+fun ContextElementSheet(
+    element: PendingContextElement,
+    onDownloadUrl: (String, String?) -> Unit,
+    onPreDownloadSite: (String) -> Unit,
+    onOpenNewTab: (String, Boolean) -> Unit,
+    onCopyUrl: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 8.dp)
+        ) {
+            val headerTitle = element.title?.takeIf { it.isNotBlank() }
+                ?: element.altText?.takeIf { it.isNotBlank() }
+                ?: element.linkUri
+                ?: element.srcUri
+                ?: "Page Element"
+            Text(
+                text = headerTitle,
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(10.dp))
+
+            element.srcUri?.let { src ->
+                MenuListRow(
+                    icon = Icons.Outlined.Download,
+                    title = "Download Image / Media",
+                    tag = "context_download_image"
+                ) {
+                    onDownloadUrl(src, null)
+                    onDismiss()
+                }
+            }
+            element.linkUri?.let { link ->
+                MenuListRow(
+                    icon = Icons.Outlined.Download,
+                    title = "Download Linked File",
+                    tag = "context_download_link"
+                ) {
+                    onDownloadUrl(link, null)
+                    onDismiss()
+                }
+                MenuListRow(
+                    icon = Icons.Outlined.DownloadForOffline,
+                    title = "Pre-download & Open Site Offline",
+                    tag = "context_predownload_site"
+                ) {
+                    onPreDownloadSite(link)
+                    onDismiss()
+                }
+                MenuListRow(
+                    icon = Icons.AutoMirrored.Outlined.OpenInNew,
+                    title = "Open in New Tab",
+                    tag = "context_open_new_tab"
+                ) {
+                    onOpenNewTab(link, false)
+                    onDismiss()
+                }
+                MenuListRow(
+                    icon = Icons.Rounded.PrivacyTip,
+                    title = "Open in Incognito Shield Tab",
+                    tag = "context_open_incognito_tab"
+                ) {
+                    onOpenNewTab(link, true)
+                    onDismiss()
+                }
+                MenuListRow(
+                    icon = Icons.Outlined.ContentCopy,
+                    title = "Copy Link Address",
+                    tag = "context_copy_link"
+                ) {
+                    onCopyUrl(link)
+                    onDismiss()
+                }
+            } ?: element.srcUri?.let { src ->
+                MenuListRow(
+                    icon = Icons.Outlined.ContentCopy,
+                    title = "Copy Media URL",
+                    tag = "context_copy_src"
+                ) {
+                    onCopyUrl(src)
+                    onDismiss()
+                }
+            }
+
+            Spacer(Modifier.height(14.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
 fun BookmarksSheet(
     bookmarks: List<BookmarkEntity>,
     onOpenUrl: (String) -> Unit,
+    onPreDownloadUrl: (String) -> Unit,
     onDeleteBookmark: (Long) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -360,6 +528,9 @@ fun BookmarksSheet(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(item.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(item.url, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            IconButton(onClick = { onPreDownloadUrl(item.url); onDismiss() }) {
+                                Icon(Icons.Outlined.DownloadForOffline, contentDescription = "Pre-download & open offline", modifier = Modifier.size(20.dp))
                             }
                             IconButton(onClick = { onDeleteBookmark(item.id) }) {
                                 Icon(Icons.Outlined.Delete, contentDescription = "Remove bookmark", modifier = Modifier.size(20.dp))
@@ -435,10 +606,16 @@ fun HistorySheet(
 @Composable
 fun DownloadsSheet(
     downloads: List<DownloadEntity>,
+    offlineSites: List<OfflineSiteEntity>,
     onOpenDownload: (DownloadEntity) -> Unit,
     onDeleteDownload: (Long) -> Unit,
+    onOpenOfflineSite: (OfflineSiteEntity) -> Unit,
+    onSyncAllOffline: () -> Unit,
+    onDeleteOfflineSite: (OfflineSiteEntity) -> Unit,
     onDismiss: () -> Unit
 ) {
+    var selectedSection by remember { mutableIntStateOf(0) }
+
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
@@ -446,32 +623,104 @@ fun DownloadsSheet(
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 8.dp)
         ) {
-            Text(stringResource(R.string.downloads_title), style = MaterialTheme.typography.headlineSmall)
-            Spacer(Modifier.height(12.dp))
-            if (downloads.isEmpty()) {
-                Text("No downloads yet.", style = MaterialTheme.typography.bodyMedium)
-            } else {
-                LazyColumn(modifier = Modifier.heightIn(max = 400.dp)) {
-                    items(downloads, key = { it.id }) { dl ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 56.dp)
-                                .clickable(enabled = dl.status == "COMPLETED") { onOpenDownload(dl) }
-                                .padding(vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(dl.fileName, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                val sizeKb = dl.downloadedBytes / 1024L
-                                Text(
-                                    text = "${dl.status} • ${sizeKb} KB",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Downloads & Cache", style = MaterialTheme.typography.headlineSmall)
+                if (selectedSection == 1 && offlineSites.isNotEmpty()) {
+                    TextButton(
+                        onClick = onSyncAllOffline,
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("sync_all_offline_button")
+                    ) {
+                        Icon(Icons.Outlined.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Sync All")
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = selectedSection == 0,
+                    onClick = { selectedSection = 0 },
+                    label = { Text("Files (${downloads.size})") },
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("downloads_files_tab")
+                )
+                FilterChip(
+                    selected = selectedSection == 1,
+                    onClick = { selectedSection = 1 },
+                    label = { Text("Offline Sites (${offlineSites.size})") },
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("downloads_offline_tab")
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+
+            if (selectedSection == 0) {
+                if (downloads.isEmpty()) {
+                    Text("No downloaded files yet. Saved files go to Downloads/SakeAura.", style = MaterialTheme.typography.bodyMedium)
+                } else {
+                    LazyColumn(modifier = Modifier.heightIn(max = 380.dp)) {
+                        items(downloads, key = { it.id }) { dl ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 56.dp)
+                                    .clickable(enabled = dl.status == "COMPLETED") { onOpenDownload(dl) }
+                                    .padding(vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(dl.fileName, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    val sizeKb = dl.downloadedBytes / 1024L
+                                    Text(
+                                        text = "${dl.status} • ${sizeKb} KB",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                IconButton(onClick = { onDeleteDownload(dl.id) }) {
+                                    Icon(Icons.Outlined.Delete, contentDescription = "Remove download record", modifier = Modifier.size(20.dp))
+                                }
                             }
-                            IconButton(onClick = { onDeleteDownload(dl.id) }) {
-                                Icon(Icons.Outlined.Delete, contentDescription = "Remove download record", modifier = Modifier.size(20.dp))
+                        }
+                    }
+                }
+            } else {
+                if (offlineSites.isEmpty()) {
+                    Text("No cached sites yet. Tap the download icon in the address bar or visit a site 2+ times for automatic fast caching & sync.", style = MaterialTheme.typography.bodyMedium)
+                } else {
+                    val fmt = remember { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT) }
+                    LazyColumn(modifier = Modifier.heightIn(max = 380.dp)) {
+                        items(offlineSites, key = { it.normalizedUrl }) { site ->
+                            val syncText = if (site.lastSyncedAt > 0L) {
+                                "Synced ${fmt.format(Date(site.lastSyncedAt))}"
+                            } else {
+                                "Tracked (${site.visitCount} visit)"
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 56.dp)
+                                    .clickable { onOpenOfflineSite(site); onDismiss() }
+                                    .padding(vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(site.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(
+                                        text = "${site.visitCount} visits • ${site.sizeBytes / 1024} KB • $syncText",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                IconButton(onClick = { onDeleteOfflineSite(site) }) {
+                                    Icon(Icons.Outlined.Delete, contentDescription = "Remove offline site", modifier = Modifier.size(20.dp))
+                                }
                             }
                         }
                     }
@@ -485,12 +734,25 @@ fun DownloadsSheet(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsSheet(
+    activeUrl: String?,
+    accountState: AccountAuthUiState,
     preferences: BrowserPreferences,
+    offlineSites: List<OfflineSiteEntity>,
+    bundleProgress: OfflineBundleProgress,
     companionStatus: SheildlenzPolicyBridge.CompanionStatus,
     updateState: UpdateState,
+    onSignInGoogle: () -> Unit,
+    onSyncAccountNow: () -> Unit,
+    onSignOutAccount: () -> Unit,
     onSelectSearchEngine: (SearchEngine) -> Unit,
     onToggleDesktopDefault: (Boolean) -> Unit,
     onToggleAutoCheckUpdates: (Boolean) -> Unit,
+    onToggleAutoCacheRepeat: (Boolean) -> Unit,
+    onToggleOfflineFullBundle: (Boolean) -> Unit,
+    onDownloadFullPage: (String) -> Unit,
+    onDownloadAllSpeedDials: () -> Unit,
+    onSyncAllOffline: () -> Unit,
+    onClearOfflineCache: () -> Unit,
     onCheckUpdates: () -> Unit,
     onDownloadUpdate: (ReleaseMetadata) -> Unit,
     onInstallReadyUpdate: (UpdateState.ReadyToInstall) -> Unit,
@@ -510,6 +772,30 @@ fun SettingsSheet(
                     text = "SakeAura v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) • GeckoView Engine",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            item {
+                AccountSyncCard(
+                    accountState = accountState,
+                    onSignInClick = onSignInGoogle,
+                    onSyncNowClick = onSyncAccountNow,
+                    onSignOutClick = onSignOutAccount
+                )
+            }
+
+            item {
+                OfflinePageBundlerCard(
+                    activeUrl = activeUrl,
+                    preferences = preferences,
+                    offlineSites = offlineSites,
+                    bundleProgress = bundleProgress,
+                    onToggleAutoCache = onToggleAutoCacheRepeat,
+                    onToggleFullBundle = onToggleOfflineFullBundle,
+                    onDownloadUrl = onDownloadFullPage,
+                    onDownloadAllSpeedDials = onDownloadAllSpeedDials,
+                    onSyncAllOffline = onSyncAllOffline,
+                    onClearCache = onClearOfflineCache
                 )
             }
 

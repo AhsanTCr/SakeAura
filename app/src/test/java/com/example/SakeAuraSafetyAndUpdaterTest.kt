@@ -80,4 +80,31 @@ class SakeAuraSafetyAndUpdaterTest {
         )
         assertTrue(GitHubSelfUpdater.compareVersionNames("1.12", "1.05") > 0)
     }
+
+    @Test
+    fun `blocks AI undress and nudify domains and queries while allowing benign words`() {
+        val undressApp = ProxyAndSafetyDetector.evaluateUrl("https://undress.app/")
+        assertTrue(undressApp.isBlocked)
+        assertEquals(BlockCategory.ADULT_CONTENT, undressApp.category)
+
+        val undressAi = ProxyAndSafetyDetector.evaluateUrl("https://undress.ai/upload")
+        assertTrue(undressAi.isBlocked)
+        assertEquals(BlockCategory.ADULT_CONTENT, undressAi.category)
+
+        val nudifySite = ProxyAndSafetyDetector.evaluateUrl("https://nudify.online/")
+        assertTrue(nudifySite.isBlocked)
+
+        val clothoff = ProxyAndSafetyDetector.evaluateUrl("https://clothoff.net/")
+        assertTrue(clothoff.isBlocked)
+
+        val searchQuery = ProxyAndSafetyDetector.evaluateUrl("https://www.google.com/search?q=undress+app&safe=active")
+        assertTrue(searchQuery.isBlocked)
+        assertEquals(BlockCategory.ADULT_CONTENT, searchQuery.category)
+
+        // Benign words and universities must never false-positive
+        assertFalse(ProxyAndSafetyDetector.evaluateUrl("https://www.sussex.ac.uk/").isBlocked)
+        assertFalse(ProxyAndSafetyDetector.evaluateUrl("https://www.essex.ac.uk/").isBlocked)
+        assertFalse(ProxyAndSafetyDetector.evaluateUrl("https://www.thelaundress.com/").isBlocked)
+        assertFalse(ProxyAndSafetyDetector.evaluateUrl("https://www.dressbarn.com/").isBlocked)
+    }
 }

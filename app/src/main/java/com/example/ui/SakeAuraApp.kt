@@ -1,6 +1,9 @@
 package com.example.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -8,7 +11,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,14 +25,15 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -39,7 +42,10 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
+import androidx.compose.material.icons.filled.OfflinePin
+import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.DownloadForOffline
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.MoreVert
@@ -79,6 +85,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -89,12 +96,15 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.auth.AccountAuthUiState
 import com.example.browser.BrowserTab
 import com.example.browser.BrowserViewModel
 import com.example.data.BookmarkEntity
 import com.example.data.BrowserPreferences
+import com.example.data.OfflineSiteEntity
 import com.example.shield.SheildlenzPolicyBridge
 import com.example.updater.UpdateState
 import org.mozilla.geckoview.GeckoSession
@@ -107,19 +117,40 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
     val bookmarks by viewModel.bookmarks.collectAsStateWithLifecycle()
     val history by viewModel.history.collectAsStateWithLifecycle()
     val downloads by viewModel.downloads.collectAsStateWithLifecycle()
+    val offlineSites by viewModel.offlineSites.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+    val accountState by viewModel.accountState.collectAsStateWithLifecycle()
+    val offlineBundleProgress by viewModel.offlineBundleProgress.collectAsStateWithLifecycle()
     val androidPermRequest by viewModel.androidPermissionRequest.collectAsStateWithLifecycle()
     val contentPermRequest by viewModel.contentPermissionRequest.collectAsStateWithLifecycle()
 
     var activeSheet by remember { mutableStateOf(ActiveSheet.NONE) }
     val snackbarHostState = remember { SnackbarHostState() }
     val focusManager = LocalFocusManager.current
+    val context = LocalContext.current
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
         val allGranted = results.values.all { it }
         viewModel.onAndroidPermissionsResult(allGranted)
+    }
+
+    val legacyStorageLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                legacyStorageLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            }
+        }
+        viewModel.attemptSilentSignIn(context)
     }
 
     LaunchedEffect(androidPermRequest) {
@@ -136,11 +167,11 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
 
     val activeTab = uiState.activeTab
 
-    BackHandler(enabled = activeSheet != ActiveSheet.NONE || (activeTab != null && !activeTab.isSpeedDial)) {
-        if (activeSheet != ActiveSheet.NONE) {
-            activeSheet = ActiveSheet.NONE
-        } else {
-            viewModel.goBack()
+    BackHandler(enabled = activeSheet != ActiveSheet.NONE || uiState.contextElement != null || (activeTab != null && !activeTab.isSpeedDial)) {
+        when {
+            uiState.contextElement != null -> viewModel.dismissContextMenu()
+            activeSheet != ActiveSheet.NONE -> activeSheet = ActiveSheet.NONE
+            else -> viewModel.goBack()
         }
     }
 
@@ -154,6 +185,7 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
             if (!uiState.isFullScreen) {
                 OmniboxTopBar(
                     activeTab = activeTab,
+                    accountState = accountState,
                     omniboxInput = uiState.omniboxInput,
                     isFocused = uiState.isOmniboxFocused,
                     isFindVisible = uiState.isFindBarVisible,
@@ -164,9 +196,15 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
                         focusManager.clearFocus()
                         viewModel.submitOmnibox(uiState.omniboxInput)
                     },
+                    onPreDownloadAndOpen = {
+                        focusManager.clearFocus()
+                        viewModel.preDownloadAndOpen(uiState.omniboxInput)
+                    },
+                    onSaveActiveSiteOffline = viewModel::downloadOrSyncActiveSite,
                     onClear = { viewModel.updateOmniboxInput("") },
                     onReloadOrStop = viewModel::reloadOrStop,
                     onShieldClick = { activeSheet = ActiveSheet.SETTINGS },
+                    onAccountClick = { activeSheet = ActiveSheet.SETTINGS },
                     onFindQueryChange = { q -> viewModel.updateFindQuery(q, findNext = true) },
                     onFindPrev = { viewModel.updateFindQuery(uiState.findInPageQuery, findNext = false) },
                     onFindNext = { viewModel.updateFindQuery(uiState.findInPageQuery, findNext = true) },
@@ -197,10 +235,13 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
                 SpeedDialWorkspace(
                     activeTab = activeTab,
                     bookmarks = bookmarks,
+                    offlineSites = offlineSites,
                     preferences = preferences,
                     companionStatus = uiState.companionStatus,
                     updateState = updateState,
                     onOpenBookmark = { url -> viewModel.loadUrlInTab(activeTab?.id ?: return@SpeedDialWorkspace, url) },
+                    onOpenOfflineSite = viewModel::openOfflineSite,
+                    onSyncAllOffline = viewModel::syncAllOfflineSites,
                     onOpenSettings = { activeSheet = ActiveSheet.SETTINGS }
                 )
             } else {
@@ -233,6 +274,17 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
         )
     }
 
+    uiState.contextElement?.let { element ->
+        ContextElementSheet(
+            element = element,
+            onDownloadUrl = { url, mime -> viewModel.downloadDirectUrl(url, mime) },
+            onPreDownloadSite = viewModel::preDownloadAndOpen,
+            onOpenNewTab = { url, incognito -> viewModel.createTab(isIncognito = incognito, initialUrl = url, select = true) },
+            onCopyUrl = viewModel::copyUrlToClipboard,
+            onDismiss = viewModel::dismissContextMenu
+        )
+    }
+
     when (activeSheet) {
         ActiveSheet.NONE -> Unit
         ActiveSheet.TABS -> TabsBottomSheet(
@@ -253,8 +305,10 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
             val isBookmarked = activeTab != null && bookmarks.any { it.url == activeTab.url }
             BrowserMenuSheet(
                 activeTab = activeTab,
+                accountState = accountState,
                 isBookmarked = isBookmarked,
                 onToggleBookmark = viewModel::toggleCurrentBookmark,
+                onSaveSiteOffline = viewModel::downloadOrSyncActiveSite,
                 onToggleDesktopMode = viewModel::toggleDesktopMode,
                 onFindInPage = viewModel::toggleFindBar,
                 onShare = viewModel::shareActivePage,
@@ -268,6 +322,7 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
         ActiveSheet.BOOKMARKS -> BookmarksSheet(
             bookmarks = bookmarks,
             onOpenUrl = { url -> activeTab?.let { viewModel.loadUrlInTab(it.id, url) } },
+            onPreDownloadUrl = viewModel::preDownloadAndOpen,
             onDeleteBookmark = viewModel::deleteBookmark,
             onDismiss = { activeSheet = ActiveSheet.NONE }
         )
@@ -280,17 +335,34 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
         )
         ActiveSheet.DOWNLOADS -> DownloadsSheet(
             downloads = downloads,
+            offlineSites = offlineSites,
             onOpenDownload = viewModel::openDownload,
             onDeleteDownload = viewModel::deleteDownload,
+            onOpenOfflineSite = viewModel::openOfflineSite,
+            onSyncAllOffline = viewModel::syncAllOfflineSites,
+            onDeleteOfflineSite = viewModel::deleteOfflineSite,
             onDismiss = { activeSheet = ActiveSheet.NONE }
         )
         ActiveSheet.SETTINGS -> SettingsSheet(
+            activeUrl = activeTab?.url?.takeIf { !activeTab.isSpeedDial },
+            accountState = accountState,
             preferences = preferences,
+            offlineSites = offlineSites,
+            bundleProgress = offlineBundleProgress,
             companionStatus = uiState.companionStatus,
             updateState = updateState,
+            onSignInGoogle = { viewModel.signInWithGoogle(context) },
+            onSyncAccountNow = { viewModel.syncCloudDataNow(silent = false) },
+            onSignOutAccount = viewModel::signOutAccount,
             onSelectSearchEngine = viewModel::setSearchEngine,
             onToggleDesktopDefault = viewModel::setDesktopModeByDefault,
             onToggleAutoCheckUpdates = viewModel::setAutoCheckUpdates,
+            onToggleAutoCacheRepeat = viewModel::setAutoCacheRepeatVisits,
+            onToggleOfflineFullBundle = viewModel::setOfflineFullBundle,
+            onDownloadFullPage = viewModel::downloadFullPageFromSettings,
+            onDownloadAllSpeedDials = viewModel::downloadAllSpeedDialSites,
+            onSyncAllOffline = viewModel::syncAllOfflineSites,
+            onClearOfflineCache = viewModel::clearAllOfflineCache,
             onCheckUpdates = viewModel::checkForUpdatesManually,
             onDownloadUpdate = viewModel::downloadUpdate,
             onInstallReadyUpdate = viewModel::installReadyUpdate,
@@ -302,6 +374,7 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
 @Composable
 private fun OmniboxTopBar(
     activeTab: BrowserTab?,
+    accountState: AccountAuthUiState,
     omniboxInput: String,
     isFocused: Boolean,
     isFindVisible: Boolean,
@@ -309,9 +382,12 @@ private fun OmniboxTopBar(
     onInputChange: (String) -> Unit,
     onFocusChange: (Boolean) -> Unit,
     onSubmit: () -> Unit,
+    onPreDownloadAndOpen: () -> Unit,
+    onSaveActiveSiteOffline: () -> Unit,
     onClear: () -> Unit,
     onReloadOrStop: () -> Unit,
     onShieldClick: () -> Unit,
+    onAccountClick: () -> Unit,
     onFindQueryChange: (String) -> Unit,
     onFindPrev: () -> Unit,
     onFindNext: () -> Unit,
@@ -414,6 +490,17 @@ private fun OmniboxTopBar(
 
                         if (isFocused && omniboxInput.isNotEmpty()) {
                             IconButton(
+                                onClick = onPreDownloadAndOpen,
+                                modifier = Modifier.testTag("omnibox_predownload_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.DownloadForOffline,
+                                    contentDescription = stringResource(R.string.cd_predownload_site),
+                                    tint = MaterialTheme.colorScheme.secondary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            IconButton(
                                 onClick = onClear,
                                 modifier = Modifier.testTag("omnibox_clear_button")
                             ) {
@@ -424,6 +511,25 @@ private fun OmniboxTopBar(
                                 )
                             }
                         } else if (activeTab != null && !activeTab.isSpeedDial) {
+                            IconButton(
+                                onClick = onSaveActiveSiteOffline,
+                                modifier = Modifier.testTag("omnibox_save_site_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (activeTab.isFastCacheActive) {
+                                        Icons.Filled.OfflinePin
+                                    } else {
+                                        Icons.Outlined.DownloadForOffline
+                                    },
+                                    contentDescription = stringResource(R.string.cd_download_site_offline),
+                                    tint = if (activeTab.isFastCacheActive) {
+                                        MaterialTheme.colorScheme.secondary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                             IconButton(
                                 onClick = onReloadOrStop,
                                 modifier = Modifier.testTag("omnibox_reload_button")
@@ -438,6 +544,66 @@ private fun OmniboxTopBar(
                             }
                         }
                     }
+                }
+                if (!isFocused) {
+                    Spacer(Modifier.width(4.dp))
+                    IconButton(
+                        onClick = onAccountClick,
+                        modifier = Modifier.testTag("omnibox_account_button")
+                    ) {
+                        val user = accountState.user
+                        if (user != null) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.secondary.copy(alpha = 0.22f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = user.displayName.take(1).uppercase(),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.secondary,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.secondary)
+                                )
+                            }
+                        } else {
+                            Icon(
+                                imageVector = Icons.Outlined.AccountCircle,
+                                contentDescription = stringResource(R.string.cd_account_sync),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (activeTab != null && !activeTab.isSpeedDial && (activeTab.isFastCacheActive || activeTab.isSyncingOffline)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (activeTab.isSyncingOffline) {
+                            "Fast Cache Active • Syncing latest page..."
+                        } else {
+                            "Fast Offline Cache • Synced"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
                 }
             }
 
@@ -581,16 +747,22 @@ private fun BrowserBottomBar(
 private fun SpeedDialWorkspace(
     activeTab: BrowserTab?,
     bookmarks: List<BookmarkEntity>,
+    offlineSites: List<OfflineSiteEntity>,
     preferences: BrowserPreferences,
     companionStatus: SheildlenzPolicyBridge.CompanionStatus,
     updateState: UpdateState,
     onOpenBookmark: (String) -> Unit,
+    onOpenOfflineSite: (OfflineSiteEntity) -> Unit,
+    onSyncAllOffline: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
     val isIncognito = activeTab?.isIncognito == true
     val primary = MaterialTheme.colorScheme.primary
     val secondary = MaterialTheme.colorScheme.secondary
     val bg = MaterialTheme.colorScheme.background
+    val cachedSites = remember(offlineSites) {
+        offlineSites.filter { it.localHtmlPath.isNotBlank() && (it.isPinnedOffline || it.visitCount >= 2) }
+    }
 
     Box(
         modifier = Modifier
@@ -657,7 +829,7 @@ private fun SpeedDialWorkspace(
                                 style = MaterialTheme.typography.headlineSmall
                             )
                             Text(
-                                text = "GeckoView Engine • Hidden-Proxy & SafeSearch Locked",
+                                text = "GeckoView Engine • Hidden-Proxy, Nudify & SafeSearch Locked",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -700,7 +872,6 @@ private fun SpeedDialWorkspace(
                         modifier = Modifier.padding(14.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                    if (updateState is UpdateState.UpdateAvailable || updateState is UpdateState.ReadyToInstall) {
                         Text(
                             text = if (updateState is UpdateState.UpdateAvailable) {
                                 "Update ${updateState.release.tagName} available — tap to verify & install"
@@ -712,11 +883,59 @@ private fun SpeedDialWorkspace(
                             fontWeight = FontWeight.SemiBold
                         )
                     }
+                }
+            }
+
+            if (cachedSites.isNotEmpty()) {
+                Spacer(Modifier.height(16.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Fast Offline & Repeat Sites",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    )
+                    TextButton(onClick = onSyncAllOffline, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text("Sync All")
+                    }
+                }
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    items(cachedSites.take(10), key = { it.normalizedUrl }) { site ->
+                        Card(
+                            onClick = { onOpenOfflineSite(site) },
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.secondary.copy(alpha = 0.10f)
+                            ),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.3f)),
+                            modifier = Modifier.width(156.dp).heightIn(min = 68.dp)
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp)) {
+                                Text(
+                                    text = site.title,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${site.visitCount} visits • Offline Synced",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                    maxLines = 1
+                                )
+                            }
+                        }
                     }
                 }
             }
 
-            Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(16.dp))
             Text(
                 text = stringResource(R.string.speed_dial_title),
                 style = MaterialTheme.typography.titleMedium,

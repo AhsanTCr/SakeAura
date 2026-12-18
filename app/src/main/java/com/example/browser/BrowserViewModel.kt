@@ -1,15 +1,23 @@
 package com.example.browser
 
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.auth.AccountAuthManager
+import com.example.auth.AccountAuthUiState
 import com.example.data.BookmarkEntity
 import com.example.data.BrowserDownloader
 import com.example.data.BrowserPreferences
 import com.example.data.BrowserRepository
+import com.example.data.CloudSyncRepository
 import com.example.data.DownloadEntity
 import com.example.data.HistoryEntity
+import com.example.data.OfflineSiteEntity
+import com.example.data.OfflineSiteManager
 import com.example.engine.GeckoEngineProvider
 import com.example.shield.BlockCategory
 import com.example.shield.ProxyAndSafetyDetector
@@ -49,7 +57,10 @@ data class BrowserTab(
     val canGoBack: Boolean = false,
     val canGoForward: Boolean = false,
     val isSecure: Boolean = false,
-    val isDesktopMode: Boolean = false
+    val isDesktopMode: Boolean = false,
+    val isFastCacheActive: Boolean = false,
+    val isSyncingOffline: Boolean = false,
+    val lastSyncedAt: Long = 0L
 )
 
 data class PendingAndroidPermissionRequest(
@@ -63,6 +74,14 @@ data class PendingContentPermissionRequest(
     val result: GeckoResult<Int>
 )
 
+data class PendingContextElement(
+    val linkUri: String?,
+    val srcUri: String?,
+    val title: String?,
+    val altText: String?,
+    val pageUrl: String?
+)
+
 data class BrowserUiState(
     val tabs: List<BrowserTab> = emptyList(),
     val activeTabId: String = "",
@@ -71,6 +90,7 @@ data class BrowserUiState(
     val isFullScreen: Boolean = false,
     val findInPageQuery: String = "",
     val isFindBarVisible: Boolean = false,
+    val contextElement: PendingContextElement? = null,
     val companionStatus: SheildlenzPolicyBridge.CompanionStatus =
         SheildlenzPolicyBridge.CompanionStatus(false, false, 0)
 ) {
@@ -78,11 +98,23 @@ data class BrowserUiState(
         get() = tabs.firstOrNull { it.id == activeTabId } ?: tabs.firstOrNull()
 }
 
+data class OfflineBundleProgress(
+    val isRunning: Boolean = false,
+    val stage: String = "",
+    val percent: Int = 0,
+    val targetLabel: String = "",
+    val lastResultMessage: String? = null,
+    val isError: Boolean = false
+)
+
 class BrowserViewModel(application: Application) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
     private val repository = BrowserRepository(appContext)
     private val downloader = BrowserDownloader(appContext, repository, viewModelScope)
+    private val offlineManager = OfflineSiteManager(appContext, repository)
+    private val accountAuthManager = AccountAuthManager(appContext)
+    private val cloudSyncRepository = CloudSyncRepository(appContext)
 
     private val runtime: GeckoRuntime by lazy { GeckoEngineProvider.getRuntime(appContext) }
     private val sessions = mutableMapOf<String, GeckoSession>()
@@ -91,7 +123,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val _uiState = MutableStateFlow(BrowserUiState())
     val uiState: StateFlow<BrowserUiState> = _uiState.asStateFlow()
 
-    private val _toastEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    private val _toastEvents = MutableSharedFlow<String>(extraBufferCapacity = 12)
     val toastEvents: SharedFlow<String> = _toastEvents.asSharedFlow()
 
     private val _androidPermissionRequest = MutableStateFlow<PendingAndroidPermissionRequest?>(null)
@@ -114,13 +146,24 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     val downloads: StateFlow<List<DownloadEntity>> = repository.downloads
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val offlineSites: StateFlow<List<OfflineSiteEntity>> = repository.offlineSites
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val updateState: StateFlow<UpdateState> = GitHubSelfUpdater.state
+
+    val accountState: StateFlow<AccountAuthUiState> = accountAuthManager.state
+
+    private val _offlineBundleProgress = MutableStateFlow(OfflineBundleProgress())
+    val offlineBundleProgress: StateFlow<OfflineBundleProgress> = _offlineBundleProgress.asStateFlow()
 
     init {
         GeckoEngineProvider.setGuardEventListener { event ->
             val currentTab = _uiState.value.activeTab ?: return@setGuardEventListener
-            if (event.type == "PROXY_DOM_DETECTED" || event.type == "PROXY_REQUEST_BLOCKED") {
-                closeProxyTabSilently(currentTab.id, BlockCategory.HIDDEN_PROXY)
+            when (event.type) {
+                "PROXY_DOM_DETECTED", "PROXY_REQUEST_BLOCKED" ->
+                    closeProxyTabSilently(currentTab.id, BlockCategory.HIDDEN_PROXY)
+                "ADULT_DOM_DETECTED", "ADULT_REQUEST_BLOCKED" ->
+                    closeProxyTabSilently(currentTab.id, BlockCategory.ADULT_CONTENT)
             }
         }
 
@@ -225,6 +268,432 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         loadUrlInTab(active.id, destination)
     }
 
+    fun preDownloadAndOpen(rawInput: String) {
+        val active = _uiState.value.activeTab ?: return
+        val destination = SafeSearchEnforcer.buildOmniboxDestination(
+            rawInput = rawInput,
+            engine = preferences.value.searchEngine
+        )
+        val check = ProxyAndSafetyDetector.evaluateUrl(destination, syncedCompanionDomains)
+        if (check.isBlocked) {
+            closeProxyTabSilently(active.id, check.category ?: BlockCategory.HIDDEN_PROXY)
+            return
+        }
+
+        _uiState.update { it.copy(omniboxInput = destination, isOmniboxFocused = false) }
+        updateTab(active.id) {
+            it.copy(
+                url = destination,
+                isSpeedDial = false,
+                isLoading = true,
+                isSyncingOffline = true,
+                progress = 20
+            )
+        }
+        _toastEvents.tryEmit("Pre-downloading site for offline & fast open...")
+
+        viewModelScope.launch {
+            val res = offlineManager.downloadAndCacheSite(
+                rawUrl = destination,
+                titleHint = null,
+                desktopMode = active.isDesktopMode,
+                pinOffline = true,
+                extraBlockedDomains = syncedCompanionDomains,
+                includeFullAssets = preferences.value.offlineFullBundle
+            )
+            res.onSuccess { outcome ->
+                val session = ensureSession(active)
+                updateTab(active.id) {
+                    it.copy(
+                        title = outcome.entity.title,
+                        url = outcome.entity.normalizedUrl,
+                        isSpeedDial = false,
+                        isLoading = false,
+                        progress = 100,
+                        isSecure = outcome.entity.normalizedUrl.startsWith("https://"),
+                        isFastCacheActive = true,
+                        isSyncingOffline = false,
+                        lastSyncedAt = outcome.entity.lastSyncedAt
+                    )
+                }
+                session.load(GeckoSession.Loader().data(outcome.htmlBytes, "text/html"))
+                _toastEvents.tryEmit("Downloaded & opened: ${outcome.entity.title}")
+            }.onFailure { err ->
+                val msg = err.message.orEmpty()
+                if (msg.startsWith("NON_HTML:")) {
+                    updateTab(active.id) { it.copy(isLoading = false, isSyncingOffline = false) }
+                    downloadDirectUrl(destination, msg.removePrefix("NON_HTML:"))
+                } else {
+                    updateTab(active.id) { it.copy(isSyncingOffline = false) }
+                    val fallbackSession = ensureSession(active)
+                    fallbackSession.loadUri(destination)
+                    _toastEvents.tryEmit("Offline pre-download failed (${msg.ifBlank { "network" }}), loading live")
+                }
+            }
+        }
+    }
+
+    fun downloadOrSyncActiveSite() {
+        val active = _uiState.value.activeTab ?: return
+        if (active.isSpeedDial || active.url.isBlank()) {
+            _toastEvents.tryEmit("Open or type a site URL first to download offline")
+            return
+        }
+        val check = ProxyAndSafetyDetector.evaluateUrl(active.url, syncedCompanionDomains)
+        if (check.isBlocked) {
+            closeProxyTabSilently(active.id, check.category ?: BlockCategory.HIDDEN_PROXY)
+            return
+        }
+
+        updateTab(active.id) { it.copy(isSyncingOffline = true) }
+        viewModelScope.launch {
+            val res = offlineManager.downloadAndCacheSite(
+                rawUrl = active.url,
+                titleHint = active.title,
+                desktopMode = active.isDesktopMode,
+                pinOffline = true,
+                extraBlockedDomains = syncedCompanionDomains,
+                includeFullAssets = preferences.value.offlineFullBundle
+            )
+            res.onSuccess { outcome ->
+                updateTab(active.id) {
+                    it.copy(
+                        isFastCacheActive = true,
+                        isSyncingOffline = false,
+                        lastSyncedAt = outcome.entity.lastSyncedAt
+                    )
+                }
+                _toastEvents.tryEmit("Saved & synced offline (${outcome.entity.sizeBytes / 1024} KB)")
+            }.onFailure { err ->
+                updateTab(active.id) { it.copy(isSyncingOffline = false) }
+                if (err.message.orEmpty().startsWith("NON_HTML:")) {
+                    downloadDirectUrl(active.url, err.message.orEmpty().removePrefix("NON_HTML:"))
+                } else {
+                    _toastEvents.tryEmit(err.message ?: "Unable to save site offline")
+                }
+            }
+        }
+    }
+
+    fun openOfflineSite(site: OfflineSiteEntity) {
+        val active = _uiState.value.activeTab ?: return
+        val check = ProxyAndSafetyDetector.evaluateUrl(site.normalizedUrl, syncedCompanionDomains)
+        if (check.isBlocked) {
+            viewModelScope.launch { offlineManager.deleteOfflineSite(site) }
+            _toastEvents.tryEmit("Restricted site removed")
+            return
+        }
+
+        val session = ensureSession(active)
+        val cachedBytes = offlineManager.readCachedHtmlBytes(site)
+        _uiState.update { it.copy(omniboxInput = site.normalizedUrl, isOmniboxFocused = false) }
+
+        if (cachedBytes != null) {
+            updateTab(active.id) {
+                it.copy(
+                    title = site.title,
+                    url = site.normalizedUrl,
+                    isSpeedDial = false,
+                    isLoading = false,
+                    progress = 100,
+                    isSecure = site.normalizedUrl.startsWith("https://"),
+                    isFastCacheActive = true,
+                    isSyncingOffline = offlineManager.isNetworkAvailable(),
+                    lastSyncedAt = site.lastSyncedAt
+                )
+            }
+            session.load(GeckoSession.Loader().data(cachedBytes, "text/html"))
+
+            if (offlineManager.isNetworkAvailable()) {
+                viewModelScope.launch {
+                    val synced = offlineManager.recordVisitAndAutoSync(
+                        rawUrl = site.normalizedUrl,
+                        titleHint = site.title,
+                        desktopMode = active.isDesktopMode,
+                        extraBlockedDomains = syncedCompanionDomains,
+                        autoCacheEnabled = preferences.value.autoCacheRepeatVisits,
+                        includeFullAssets = preferences.value.offlineFullBundle
+                    )
+                    updateTab(active.id) {
+                        it.copy(
+                            isSyncingOffline = false,
+                            lastSyncedAt = synced?.entity?.lastSyncedAt ?: it.lastSyncedAt
+                        )
+                    }
+                    if (synced != null && synced.contentChanged) {
+                        sessions[active.id]?.load(GeckoSession.Loader().data(synced.htmlBytes, "text/html"))
+                        _toastEvents.tryEmit("Synced latest update for ${site.title}")
+                    }
+                }
+            }
+        } else {
+            loadUrlInTab(active.id, site.normalizedUrl)
+        }
+    }
+
+    fun syncAllOfflineSites() {
+        if (_offlineBundleProgress.value.isRunning) return
+        viewModelScope.launch {
+            _offlineBundleProgress.value = OfflineBundleProgress(
+                isRunning = true,
+                stage = "Syncing saved offline bundles…",
+                percent = 15,
+                targetLabel = "Saved Sites"
+            )
+            _toastEvents.tryEmit("Syncing saved & frequently visited sites...")
+            val count = offlineManager.syncAllSavedSites(
+                extraBlockedDomains = syncedCompanionDomains,
+                includeFullAssets = preferences.value.offlineFullBundle
+            )
+            val msg = if (count > 0) "Synced $count full offline bundle(s)" else "No sites synced (check network)"
+            _offlineBundleProgress.value = OfflineBundleProgress(
+                isRunning = false,
+                stage = "",
+                percent = if (count > 0) 100 else 0,
+                lastResultMessage = msg,
+                isError = count == 0
+            )
+            _toastEvents.tryEmit(msg)
+        }
+    }
+
+    fun downloadFullPageFromSettings(rawInput: String) {
+        if (rawInput.isBlank()) {
+            _offlineBundleProgress.value = OfflineBundleProgress(
+                isRunning = false,
+                lastResultMessage = "Enter a valid website URL first.",
+                isError = true
+            )
+            return
+        }
+        val destination = SafeSearchEnforcer.buildOmniboxDestination(
+            rawInput = rawInput,
+            engine = preferences.value.searchEngine
+        )
+        val check = ProxyAndSafetyDetector.evaluateUrl(destination, syncedCompanionDomains)
+        if (check.isBlocked) {
+            _offlineBundleProgress.value = OfflineBundleProgress(
+                isRunning = false,
+                lastResultMessage = "Restricted or unsafe URL cannot be downloaded.",
+                isError = true
+            )
+            _toastEvents.tryEmit("Blocked unsafe site")
+            return
+        }
+
+        val fullBundle = preferences.value.offlineFullBundle
+        _offlineBundleProgress.value = OfflineBundleProgress(
+            isRunning = true,
+            stage = "Preparing full offline bundle…",
+            percent = 5,
+            targetLabel = destination
+        )
+
+        viewModelScope.launch {
+            val res = offlineManager.downloadAndCacheSite(
+                rawUrl = destination,
+                titleHint = null,
+                desktopMode = preferences.value.desktopModeByDefault,
+                pinOffline = true,
+                extraBlockedDomains = syncedCompanionDomains,
+                includeFullAssets = fullBundle,
+                onProgress = { stage, pct ->
+                    _offlineBundleProgress.value = OfflineBundleProgress(
+                        isRunning = true,
+                        stage = stage,
+                        percent = pct,
+                        targetLabel = destination
+                    )
+                }
+            )
+            res.onSuccess { outcome ->
+                val summary = if (outcome.bundledAssetCount > 0) {
+                    "Ready offline: ${outcome.entity.title} (${outcome.bundledAssetCount} assets, ${outcome.entity.sizeBytes / 1024} KB)"
+                } else {
+                    "Ready offline: ${outcome.entity.title} (${outcome.entity.sizeBytes / 1024} KB)"
+                }
+                _offlineBundleProgress.value = OfflineBundleProgress(
+                    isRunning = false,
+                    percent = 100,
+                    lastResultMessage = summary,
+                    isError = false
+                )
+                _toastEvents.tryEmit(summary)
+                if (accountState.value.user != null) {
+                    syncCloudDataNow(silent = true)
+                }
+            }.onFailure { err ->
+                val msg = "Download failed: ${err.message ?: "network error"}"
+                _offlineBundleProgress.value = OfflineBundleProgress(
+                    isRunning = false,
+                    percent = 0,
+                    lastResultMessage = msg,
+                    isError = true
+                )
+                _toastEvents.tryEmit(msg)
+            }
+        }
+    }
+
+    fun downloadAllSpeedDialSites() {
+        if (_offlineBundleProgress.value.isRunning) return
+        val targets = bookmarks.value.take(12).map { it.url to it.title }
+        if (targets.isEmpty()) {
+            _toastEvents.tryEmit("No Speed Dial sites to download")
+            return
+        }
+        viewModelScope.launch {
+            val fullBundle = preferences.value.offlineFullBundle
+            var successCount = 0
+            targets.forEachIndexed { index, (url, title) ->
+                val pct = ((index * 100) / targets.size).coerceIn(5, 95)
+                _offlineBundleProgress.value = OfflineBundleProgress(
+                    isRunning = true,
+                    stage = "Bundling ${index + 1}/${targets.size}: $title",
+                    percent = pct,
+                    targetLabel = title
+                )
+                val res = offlineManager.downloadAndCacheSite(
+                    rawUrl = url,
+                    titleHint = title,
+                    desktopMode = preferences.value.desktopModeByDefault,
+                    pinOffline = true,
+                    extraBlockedDomains = syncedCompanionDomains,
+                    includeFullAssets = fullBundle
+                )
+                if (res.isSuccess) successCount++
+            }
+            val msg = "Pre-downloaded $successCount/${targets.size} Speed Dial site(s) for instant loading"
+            _offlineBundleProgress.value = OfflineBundleProgress(
+                isRunning = false,
+                percent = 100,
+                lastResultMessage = msg,
+                isError = successCount == 0
+            )
+            _toastEvents.tryEmit(msg)
+        }
+    }
+
+    fun clearAllOfflineCache() {
+        viewModelScope.launch {
+            val freed = offlineManager.clearAllOfflineSites()
+            val kb = freed / 1024L
+            val msg = "Cleared offline cache (${kb} KB freed)"
+            _offlineBundleProgress.value = OfflineBundleProgress(
+                isRunning = false,
+                lastResultMessage = msg,
+                isError = false
+            )
+            _toastEvents.tryEmit(msg)
+        }
+    }
+
+    fun deleteOfflineSite(site: OfflineSiteEntity) {
+        viewModelScope.launch {
+            offlineManager.deleteOfflineSite(site)
+            if (accountState.value.user != null) {
+                cloudSyncRepository.deleteSyncedOfflineSite(site.normalizedUrl)
+            }
+        }
+    }
+
+    fun attemptSilentSignIn(hostContext: Context) {
+        accountAuthManager.attemptSilentSignIn(hostContext, viewModelScope) {
+            syncCloudDataNow(silent = true)
+        }
+    }
+
+    fun signInWithGoogle(hostContext: Context) {
+        accountAuthManager.signInWithGoogle(
+            hostContext = hostContext,
+            scope = viewModelScope,
+            onSuccess = { user ->
+                _toastEvents.tryEmit("Signed in as ${user.email}")
+                syncCloudDataNow(silent = false)
+            },
+            onError = { msg ->
+                _toastEvents.tryEmit(msg)
+            }
+        )
+    }
+
+    fun signOutAccount() {
+        accountAuthManager.signOut(
+            scope = viewModelScope,
+            onComplete = {
+                _toastEvents.tryEmit("Signed out. Local data remains on this device.")
+            }
+        )
+    }
+
+    fun syncCloudDataNow(silent: Boolean = false) {
+        if (accountState.value.user == null) {
+            if (!silent) _toastEvents.tryEmit("Sign in with Google first to sync")
+            return
+        }
+        viewModelScope.launch {
+            accountAuthManager.updateSyncStatus(isSyncing = true, message = "Syncing with Google account…")
+            val localBookmarks = repository.bookmarks.first()
+            val localOffline = repository.offlineSites.first()
+            val localPrefs = repository.preferences.first()
+
+            val result = cloudSyncRepository.syncAll(localBookmarks, localOffline, localPrefs)
+            result.onSuccess { summary ->
+                summary.pulledBookmarks.forEach { cb ->
+                    if (cb.url.isNotBlank() && !ProxyAndSafetyDetector.evaluateUrl(cb.url, syncedCompanionDomains).isBlocked) {
+                        repository.insertBookmarkIfMissing(cb.title, cb.url, cb.speedDial)
+                    }
+                }
+                summary.pulledOfflineSites.forEach { cs ->
+                    if (cs.normalizedUrl.isNotBlank() &&
+                        !ProxyAndSafetyDetector.evaluateUrl(cs.normalizedUrl, syncedCompanionDomains).isBlocked
+                    ) {
+                        val existing = repository.getOfflineSite(cs.normalizedUrl)
+                        if (existing == null) {
+                            repository.upsertOfflineSite(
+                                OfflineSiteEntity(
+                                    normalizedUrl = cs.normalizedUrl,
+                                    host = cs.host,
+                                    title = cs.title,
+                                    localHtmlPath = "",
+                                    visitCount = cs.visitCount.toInt().coerceAtLeast(1),
+                                    isPinnedOffline = cs.pinnedOffline,
+                                    lastSyncedAt = cs.lastSyncedAtMs,
+                                    sizeBytes = cs.sizeBytes,
+                                    contentHash = ""
+                                )
+                            )
+                        }
+                    }
+                }
+                summary.pulledPreferences?.let { cp ->
+                    val engine = SearchEngine.entries.firstOrNull { it.name == cp.searchEngine }
+                    if (engine != null && engine != localPrefs.searchEngine) {
+                        repository.setSearchEngine(engine)
+                    }
+                }
+                accountAuthManager.updateSyncStatus(
+                    isSyncing = false,
+                    lastSyncAt = System.currentTimeMillis(),
+                    bookmarksCount = summary.syncedBookmarks,
+                    sitesCount = summary.syncedOfflineSites,
+                    message = "Synced ${summary.syncedBookmarks} bookmarks • ${summary.syncedOfflineSites} offline sites"
+                )
+                if (!silent) {
+                    _toastEvents.tryEmit("Account & offline sites synced")
+                }
+            }.onFailure { err ->
+                accountAuthManager.updateSyncStatus(
+                    isSyncing = false,
+                    message = "Sync paused: ${err.localizedMessage ?: "check connection"}"
+                )
+                if (!silent) {
+                    _toastEvents.tryEmit("Sync failed: ${err.localizedMessage ?: "try again"}")
+                }
+            }
+        }
+    }
+
     fun navigateHome() {
         val active = _uiState.value.activeTab ?: return
         sessions[active.id]?.stop()
@@ -234,7 +703,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 url = "",
                 isSpeedDial = true,
                 isLoading = false,
-                progress = 0
+                progress = 0,
+                isFastCacheActive = false,
+                isSyncingOffline = false
             )
         }
         _uiState.update { it.copy(omniboxInput = "", isOmniboxFocused = false) }
@@ -250,18 +721,77 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
         val tab = _uiState.value.tabs.firstOrNull { it.id == tabId } ?: return
         val session = ensureSession(tab)
-        updateTab(tabId) {
-            it.copy(
-                url = normalized,
-                isSpeedDial = false,
-                isLoading = true,
-                progress = 10
-            )
-        }
         if (_uiState.value.activeTabId == tabId) {
             _uiState.update { it.copy(omniboxInput = normalized, isOmniboxFocused = false) }
         }
-        session.loadUri(normalized)
+
+        if (tab.isIncognito || !offlineManager.isSuitableForHtmlSnapshot(normalized)) {
+            updateTab(tabId) {
+                it.copy(
+                    url = normalized,
+                    isSpeedDial = false,
+                    isLoading = true,
+                    progress = 10,
+                    isFastCacheActive = false
+                )
+            }
+            session.loadUri(normalized)
+            return
+        }
+
+        viewModelScope.launch {
+            val cached = offlineManager.getCachedSite(normalized)
+            val cachedBytes = cached?.let { offlineManager.readCachedHtmlBytes(it) }
+            val online = offlineManager.isNetworkAvailable()
+
+            if (cached != null && cachedBytes != null && (cached.isPinnedOffline || cached.visitCount >= 2 || !online)) {
+                updateTab(tabId) {
+                    it.copy(
+                        title = cached.title,
+                        url = normalized,
+                        isSpeedDial = false,
+                        isLoading = false,
+                        progress = 100,
+                        isSecure = normalized.startsWith("https://"),
+                        isFastCacheActive = true,
+                        isSyncingOffline = online,
+                        lastSyncedAt = cached.lastSyncedAt
+                    )
+                }
+                session.load(GeckoSession.Loader().data(cachedBytes, "text/html"))
+
+                if (online) {
+                    val synced = offlineManager.recordVisitAndAutoSync(
+                        rawUrl = normalized,
+                        titleHint = cached.title,
+                        desktopMode = tab.isDesktopMode,
+                        extraBlockedDomains = syncedCompanionDomains,
+                        autoCacheEnabled = preferences.value.autoCacheRepeatVisits,
+                        includeFullAssets = preferences.value.offlineFullBundle
+                    )
+                    updateTab(tabId) {
+                        it.copy(
+                            isSyncingOffline = false,
+                            lastSyncedAt = synced?.entity?.lastSyncedAt ?: it.lastSyncedAt
+                        )
+                    }
+                    if (synced != null && synced.contentChanged && _uiState.value.tabs.any { it.id == tabId && it.url == normalized }) {
+                        sessions[tabId]?.load(GeckoSession.Loader().data(synced.htmlBytes, "text/html"))
+                    }
+                }
+            } else {
+                updateTab(tabId) {
+                    it.copy(
+                        url = normalized,
+                        isSpeedDial = false,
+                        isLoading = true,
+                        progress = 10,
+                        isFastCacheActive = false
+                    )
+                }
+                session.loadUri(normalized)
+            }
+        }
     }
 
     fun goBack() {
@@ -286,7 +816,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (active.isLoading) {
             session.stop()
         } else if (!active.isSpeedDial) {
-            session.reload()
+            if (active.isFastCacheActive && active.url.startsWith("http", ignoreCase = true)) {
+                updateTab(active.id) { it.copy(isFastCacheActive = false, isLoading = true, progress = 15) }
+                session.loadUri(active.url)
+            } else {
+                session.reload()
+            }
         }
     }
 
@@ -339,7 +874,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun deleteBookmark(id: Long) {
-        viewModelScope.launch { repository.deleteBookmark(id) }
+        viewModelScope.launch {
+            val targetUrl = bookmarks.value.firstOrNull { it.id == id }?.url
+            repository.deleteBookmark(id)
+            if (accountState.value.user != null && !targetUrl.isNullOrBlank()) {
+                cloudSyncRepository.deleteSyncedBookmarkByUrl(targetUrl)
+            }
+        }
     }
 
     fun deleteHistoryItem(id: Long) {
@@ -351,6 +892,34 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             repository.clearHistory()
             _toastEvents.tryEmit("Browsing history cleared")
         }
+    }
+
+    fun downloadDirectUrl(url: String, mimeTypeHint: String? = null) {
+        val activeUrl = _uiState.value.activeTab?.url
+        downloader.downloadUrl(
+            url = url,
+            mimeTypeHint = mimeTypeHint,
+            pageReferer = activeUrl,
+            extraBlockedDomains = syncedCompanionDomains,
+            onStarted = { fileName ->
+                _toastEvents.tryEmit("Downloading $fileName to Downloads/SakeAura")
+            },
+            onCompleted = { fileName, success, err ->
+                _toastEvents.tryEmit(
+                    if (success) "Downloaded: $fileName" else (err ?: "Download failed: $fileName")
+                )
+            }
+        )
+    }
+
+    fun dismissContextMenu() {
+        _uiState.update { it.copy(contextElement = null) }
+    }
+
+    fun copyUrlToClipboard(url: String) {
+        val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("URL", url))
+        _toastEvents.tryEmit("Link copied")
     }
 
     fun openDownload(download: DownloadEntity) {
@@ -373,6 +942,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun setAutoCheckUpdates(enabled: Boolean) {
         viewModelScope.launch { repository.setAutoCheckUpdates(enabled) }
+    }
+
+    fun setAutoCacheRepeatVisits(enabled: Boolean) {
+        viewModelScope.launch { repository.setAutoCacheRepeatVisits(enabled) }
+    }
+
+    fun setOfflineFullBundle(enabled: Boolean) {
+        viewModelScope.launch { repository.setOfflineFullBundle(enabled) }
     }
 
     fun checkForUpdatesManually() {
@@ -424,10 +1001,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    /**
-     * Silently closes a tab when a hidden proxy, unblocker, DoH bypass, or unsafe site is detected.
-     * Never persists discovered proxy domains to user custom blocklists.
-     */
     private fun closeProxyTabSilently(tabId: String, category: BlockCategory) {
         viewModelScope.launch {
             repository.incrementBlockedThreatCount()
@@ -514,13 +1087,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 hasUserGesture: Boolean
             ) {
                 val safeUrl = url.orEmpty()
-                if (safeUrl.isNotBlank()) {
+                if (safeUrl.isNotBlank() && !safeUrl.equals("about:blank", ignoreCase = true)) {
                     val check = ProxyAndSafetyDetector.evaluateUrl(safeUrl, syncedCompanionDomains)
                     if (check.isBlocked) {
                         closeProxyTabSilently(tab.id, check.category ?: BlockCategory.HIDDEN_PROXY)
                         return
                     }
-                    updateTab(tab.id) { it.copy(url = safeUrl, isSpeedDial = false) }
+                    updateTab(tab.id) { it.copy(url = safeUrl, isSpeedDial = false, isFastCacheActive = false) }
                     if (_uiState.value.activeTabId == tab.id && !_uiState.value.isOmniboxFocused) {
                         _uiState.update { it.copy(omniboxInput = safeUrl) }
                     }
@@ -538,7 +1111,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
         session.progressDelegate = object : GeckoSession.ProgressDelegate {
             override fun onPageStart(session: GeckoSession, url: String) {
-                updateTab(tab.id) { it.copy(isLoading = true, progress = 15) }
+                if (!url.equals("about:blank", ignoreCase = true)) {
+                    updateTab(tab.id) { it.copy(isLoading = true, progress = 15) }
+                }
             }
 
             override fun onProgressChange(session: GeckoSession, progress: Int) {
@@ -548,9 +1123,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             override fun onPageStop(session: GeckoSession, success: Boolean) {
                 updateTab(tab.id) { it.copy(isLoading = false, progress = 100) }
                 val latest = _uiState.value.tabs.firstOrNull { it.id == tab.id } ?: return
-                if (!latest.isIncognito && latest.url.isNotBlank()) {
+                if (!latest.isIncognito && latest.url.isNotBlank() && !latest.isFastCacheActive) {
                     viewModelScope.launch {
                         repository.addHistory(latest.title, latest.url)
+                        val synced = offlineManager.recordVisitAndAutoSync(
+                            rawUrl = latest.url,
+                            titleHint = latest.title,
+                            desktopMode = latest.isDesktopMode,
+                            extraBlockedDomains = syncedCompanionDomains,
+                            autoCacheEnabled = preferences.value.autoCacheRepeatVisits,
+                            includeFullAssets = preferences.value.offlineFullBundle
+                        )
+                        if (synced != null) {
+                            updateTab(tab.id) { it.copy(lastSyncedAt = synced.entity.lastSyncedAt) }
+                        }
                     }
                 }
             }
@@ -575,8 +1161,41 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
 
             override fun onExternalResponse(session: GeckoSession, response: WebResponse) {
-                downloader.enqueueExternalResponse(response) { fileName ->
-                    _toastEvents.tryEmit("Downloading $fileName")
+                val activeUrl = _uiState.value.tabs.firstOrNull { it.id == tab.id }?.url
+                downloader.enqueueExternalResponse(
+                    response = response,
+                    pageReferer = activeUrl,
+                    extraBlockedDomains = syncedCompanionDomains,
+                    onStarted = { fileName ->
+                        _toastEvents.tryEmit("Downloading $fileName to Downloads/SakeAura")
+                    },
+                    onCompleted = { fileName, success, err ->
+                        _toastEvents.tryEmit(
+                            if (success) "Downloaded: $fileName" else (err ?: "Download failed: $fileName")
+                        )
+                    }
+                )
+            }
+
+            override fun onContextMenu(
+                session: GeckoSession,
+                screenX: Int,
+                screenY: Int,
+                element: GeckoSession.ContentDelegate.ContextElement
+            ) {
+                if (!element.linkUri.isNullOrBlank() || !element.srcUri.isNullOrBlank()) {
+                    val pageUrl = _uiState.value.tabs.firstOrNull { it.id == tab.id }?.url
+                    _uiState.update {
+                        it.copy(
+                            contextElement = PendingContextElement(
+                                linkUri = element.linkUri,
+                                srcUri = element.srcUri,
+                                title = element.title,
+                                altText = element.altText,
+                                pageUrl = pageUrl
+                            )
+                        )
+                    }
                 }
             }
         }
@@ -636,6 +1255,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         super.onCleared()
+        accountAuthManager.release()
         sessions.values.forEach { it.close() }
         sessions.clear()
     }

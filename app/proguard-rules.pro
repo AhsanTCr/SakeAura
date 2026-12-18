@@ -14,3 +14,19 @@
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
+
+# Firebase Firestore / Auth / Credential Manager / Google Sign-In
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+-keep class com.example.auth.** { *; }
+-keep class com.example.data.Cloud* { *; }
+-keepclassmembers class * {
+    @com.google.firebase.firestore.DocumentId *;
+    @com.google.firebase.firestore.ServerTimestamp *;
+    @com.google.firebase.firestore.PropertyName *;
+}
+-keep class androidx.credentials.** { *; }
+-keep class com.google.android.libraries.identity.googleid.** { *; }
+-dontwarn androidx.credentials.**
+-dontwarn com.google.android.gms.**
+-dontwarn io.grpc.**
+
