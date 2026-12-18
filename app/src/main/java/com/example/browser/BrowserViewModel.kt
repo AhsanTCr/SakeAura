@@ -5,7 +5,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.auth.AccountAuthManager
@@ -25,7 +24,6 @@ import com.example.shield.ProxyAndSafetyDetector
 import com.example.shield.SafeSearchEnforcer
 import com.example.shield.SearchEngine
 import com.example.shield.SheildlenzPolicyBridge
-import com.example.ui.ActivePdfDocument
 import com.example.updater.GitHubSelfUpdater
 import com.example.updater.ReleaseMetadata
 import com.example.updater.UpdateState
@@ -90,8 +88,6 @@ data class BrowserUiState(
     val omniboxInput: String = "",
     val isOmniboxFocused: Boolean = false,
     val isFullScreen: Boolean = false,
-    val isImmersiveMode: Boolean = false,
-    val activePdf: ActivePdfDocument? = null,
     val findInPageQuery: String = "",
     val isFindBarVisible: Boolean = false,
     val contextElement: PendingContextElement? = null,
@@ -320,8 +316,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         lastSyncedAt = outcome.entity.lastSyncedAt
                     )
                 }
-                session.loadUri(outcome.localFileUri)
-                _toastEvents.tryEmit("Saved offline & opened instantly: ${outcome.entity.title}")
+                session.load(GeckoSession.Loader().data(outcome.htmlBytes, "text/html"))
+                _toastEvents.tryEmit("Downloaded & opened: ${outcome.entity.title}")
             }.onFailure { err ->
                 val msg = err.message.orEmpty()
                 if (msg.startsWith("NON_HTML:")) {
@@ -331,7 +327,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     updateTab(active.id) { it.copy(isSyncingOffline = false) }
                     val fallbackSession = ensureSession(active)
                     fallbackSession.loadUri(destination)
-                    _toastEvents.tryEmit("Opening live (${msg.ifBlank { "network" }})")
+                    _toastEvents.tryEmit("Offline pre-download failed (${msg.ifBlank { "network" }}), loading live")
                 }
             }
         }
@@ -389,10 +385,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
 
         val session = ensureSession(active)
-        val localFileUri = offlineManager.resolveLocalFileUri(site)
+        val cachedBytes = offlineManager.readCachedHtmlBytes(site)
         _uiState.update { it.copy(omniboxInput = site.normalizedUrl, isOmniboxFocused = false) }
 
-        if (localFileUri != null) {
+        if (cachedBytes != null) {
             updateTab(active.id) {
                 it.copy(
                     title = site.title,
@@ -402,15 +398,33 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     progress = 100,
                     isSecure = site.normalizedUrl.startsWith("https://"),
                     isFastCacheActive = true,
-                    isSyncingOffline = false,
+                    isSyncingOffline = offlineManager.isNetworkAvailable(),
                     lastSyncedAt = site.lastSyncedAt
                 )
             }
-            // Instant local app-like load from disk — zero network wait, zero Binder crash on Android 7!
-            session.loadUri(localFileUri)
-            viewModelScope.launch {
-                repository.addHistory(site.title, site.normalizedUrl)
-                offlineManager.recordVisitOnly(site.normalizedUrl, site.title)
+            session.load(GeckoSession.Loader().data(cachedBytes, "text/html"))
+
+            if (offlineManager.isNetworkAvailable()) {
+                viewModelScope.launch {
+                    val synced = offlineManager.recordVisitAndAutoSync(
+                        rawUrl = site.normalizedUrl,
+                        titleHint = site.title,
+                        desktopMode = active.isDesktopMode,
+                        extraBlockedDomains = syncedCompanionDomains,
+                        autoCacheEnabled = preferences.value.autoCacheRepeatVisits,
+                        includeFullAssets = preferences.value.offlineFullBundle
+                    )
+                    updateTab(active.id) {
+                        it.copy(
+                            isSyncingOffline = false,
+                            lastSyncedAt = synced?.entity?.lastSyncedAt ?: it.lastSyncedAt
+                        )
+                    }
+                    if (synced != null && synced.contentChanged) {
+                        sessions[active.id]?.load(GeckoSession.Loader().data(synced.htmlBytes, "text/html"))
+                        _toastEvents.tryEmit("Synced latest update for ${site.title}")
+                    }
+                }
             }
         } else {
             loadUrlInTab(active.id, site.normalizedUrl)
@@ -727,10 +741,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
         viewModelScope.launch {
             val cached = offlineManager.getCachedSite(normalized)
-            val localFileUri = cached?.let { offlineManager.resolveLocalFileUri(it) }
+            val cachedBytes = cached?.let { offlineManager.readCachedHtmlBytes(it) }
             val online = offlineManager.isNetworkAvailable()
 
-            if (cached != null && localFileUri != null && (cached.isPinnedOffline || !online)) {
+            if (cached != null && cachedBytes != null && (cached.isPinnedOffline || cached.visitCount >= 2 || !online)) {
                 updateTab(tabId) {
                     it.copy(
                         title = cached.title,
@@ -740,14 +754,31 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         progress = 100,
                         isSecure = normalized.startsWith("https://"),
                         isFastCacheActive = true,
-                        isSyncingOffline = false,
+                        isSyncingOffline = online,
                         lastSyncedAt = cached.lastSyncedAt
                     )
                 }
-                // Instant app-like opening from local file bundle — sync only when user requests!
-                session.loadUri(localFileUri)
-                repository.addHistory(cached.title, normalized)
-                offlineManager.recordVisitOnly(normalized, cached.title)
+                session.load(GeckoSession.Loader().data(cachedBytes, "text/html"))
+
+                if (online) {
+                    val synced = offlineManager.recordVisitAndAutoSync(
+                        rawUrl = normalized,
+                        titleHint = cached.title,
+                        desktopMode = tab.isDesktopMode,
+                        extraBlockedDomains = syncedCompanionDomains,
+                        autoCacheEnabled = preferences.value.autoCacheRepeatVisits,
+                        includeFullAssets = preferences.value.offlineFullBundle
+                    )
+                    updateTab(tabId) {
+                        it.copy(
+                            isSyncingOffline = false,
+                            lastSyncedAt = synced?.entity?.lastSyncedAt ?: it.lastSyncedAt
+                        )
+                    }
+                    if (synced != null && synced.contentChanged && _uiState.value.tabs.any { it.id == tabId && it.url == normalized }) {
+                        sessions[tabId]?.load(GeckoSession.Loader().data(synced.htmlBytes, "text/html"))
+                    }
+                }
             } else {
                 updateTab(tabId) {
                     it.copy(
@@ -760,45 +791,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 }
                 session.loadUri(normalized)
             }
-        }
-    }
-
-    fun toggleImmersiveMode() {
-        _uiState.update { it.copy(isImmersiveMode = !it.isImmersiveMode) }
-    }
-
-    fun setImmersiveMode(enabled: Boolean) {
-        _uiState.update { it.copy(isImmersiveMode = enabled) }
-    }
-
-    fun openPdfUri(uri: Uri, title: String) {
-        _uiState.update {
-            it.copy(activePdf = ActivePdfDocument(uri = uri, title = title.ifBlank { "Document.pdf" }))
-        }
-    }
-
-    fun closePdf() {
-        _uiState.update { it.copy(activePdf = null) }
-    }
-
-    fun addSpeedDialShortcut(title: String, rawUrl: String) {
-        val clean = rawUrl.trim()
-        if (clean.isBlank()) return
-        val normalized = SafeSearchEnforcer.buildOmniboxDestination(
-            rawInput = clean,
-            engine = preferences.value.searchEngine
-        )
-        val check = ProxyAndSafetyDetector.evaluateUrl(normalized, syncedCompanionDomains)
-        if (check.isBlocked) {
-            _toastEvents.tryEmit("Restricted or unsafe site cannot be added")
-            return
-        }
-        val resolvedTitle = title.trim().ifBlank {
-            runCatching { Uri.parse(normalized).host?.removePrefix("www.") }.getOrNull() ?: clean
-        }
-        viewModelScope.launch {
-            repository.addSpeedDialShortcut(resolvedTitle, normalized)
-            _toastEvents.tryEmit("Added $resolvedTitle to Speed Dial")
         }
     }
 
@@ -931,22 +923,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun openDownload(download: DownloadEntity) {
-        val isPdf = download.mimeType.contains("pdf", ignoreCase = true) ||
-            download.fileName.endsWith(".pdf", ignoreCase = true)
-        if (isPdf) {
-            val uri = if (download.localPath.startsWith("content://")) {
-                Uri.parse(download.localPath)
-            } else {
-                val f = java.io.File(download.localPath)
-                if (!f.exists()) {
-                    _toastEvents.tryEmit("PDF file no longer exists on disk.")
-                    return
-                }
-                Uri.fromFile(f)
-            }
-            openPdfUri(uri, download.fileName)
-            return
-        }
         downloader.openDownloadedFile(download).onFailure { err ->
             _toastEvents.tryEmit(err.message ?: "Unable to open file")
         }
@@ -1112,10 +1088,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             ) {
                 val safeUrl = url.orEmpty()
                 if (safeUrl.isNotBlank() && !safeUrl.equals("about:blank", ignoreCase = true)) {
-                    // Keep the original https:// URL in omnibox when displaying our local offline bundle file
-                    if (offlineManager.isOfflineBundleFileUri(safeUrl)) {
-                        return
-                    }
                     val check = ProxyAndSafetyDetector.evaluateUrl(safeUrl, syncedCompanionDomains)
                     if (check.isBlocked) {
                         closeProxyTabSilently(tab.id, check.category ?: BlockCategory.HIDDEN_PROXY)
@@ -1151,11 +1123,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             override fun onPageStop(session: GeckoSession, success: Boolean) {
                 updateTab(tab.id) { it.copy(isLoading = false, progress = 100) }
                 val latest = _uiState.value.tabs.firstOrNull { it.id == tab.id } ?: return
-                if (!latest.isIncognito &&
-                    !latest.isSpeedDial &&
-                    !latest.isFastCacheActive &&
-                    (latest.url.startsWith("http://", true) || latest.url.startsWith("https://", true))
-                ) {
+                if (!latest.isIncognito && latest.url.isNotBlank() && !latest.isFastCacheActive) {
                     viewModelScope.launch {
                         repository.addHistory(latest.title, latest.url)
                         val synced = offlineManager.recordVisitAndAutoSync(

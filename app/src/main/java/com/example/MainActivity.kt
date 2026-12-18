@@ -34,14 +34,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleViewIntent(intent: Intent?) {
-        if (intent?.action != Intent.ACTION_VIEW) return
-        val data = intent.data
-        val type = intent.type.orEmpty().lowercase()
-        val isPdf = type == "application/pdf" ||
-            data?.lastPathSegment?.endsWith(".pdf", ignoreCase = true) == true
-        if (isPdf && data != null) {
-            browserViewModel.openPdfUri(data, data.lastPathSegment ?: "Document.pdf")
-        } else {
+        if (intent?.action == Intent.ACTION_VIEW) {
             browserViewModel.handleIncomingViewIntent(intent.dataString)
         }
     }

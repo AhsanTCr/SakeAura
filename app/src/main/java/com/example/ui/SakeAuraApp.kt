@@ -1,9 +1,6 @@
 package com.example.ui
 
 import android.Manifest
-import android.app.Activity
-import android.content.Context
-import android.content.ContextWrapper
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -14,7 +11,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,7 +29,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -49,20 +44,13 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.filled.OfflinePin
 import androidx.compose.material.icons.outlined.AccountCircle
-import androidx.compose.material.icons.outlined.Bookmark
 import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.DownloadForOffline
-import androidx.compose.material.icons.outlined.FullscreenExit
-import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Home
-import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Shield
-import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.PrivacyTip
@@ -70,13 +58,11 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -93,12 +79,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -109,17 +97,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.auth.AccountAuthUiState
 import com.example.browser.BrowserTab
 import com.example.browser.BrowserViewModel
 import com.example.data.BookmarkEntity
-import com.example.data.HistoryEntity
+import com.example.data.BrowserPreferences
 import com.example.data.OfflineSiteEntity
+import com.example.shield.SheildlenzPolicyBridge
 import com.example.updater.UpdateState
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoView
@@ -139,40 +125,9 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
     val contentPermRequest by viewModel.contentPermissionRequest.collectAsStateWithLifecycle()
 
     var activeSheet by remember { mutableStateOf(ActiveSheet.NONE) }
-    var showAddShortcutDialog by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
     val focusManager = LocalFocusManager.current
     val context = LocalContext.current
-    val view = LocalView.current
-
-    val pdfPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            runCatching {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
-            }
-            val title = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { "Document.pdf" } ?: "Document.pdf"
-            viewModel.openPdfUri(uri, title)
-        }
-    }
-
-    val isFullScreenActive = uiState.isFullScreen || uiState.isImmersiveMode
-    val hideSystemBars = isFullScreenActive && uiState.activePdf == null
-
-    LaunchedEffect(hideSystemBars) {
-        val window = context.findActivity()?.window ?: return@LaunchedEffect
-        val controller = WindowCompat.getInsetsController(window, view)
-        if (hideSystemBars) {
-            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            controller.hide(WindowInsetsCompat.Type.systemBars())
-        } else {
-            controller.show(WindowInsetsCompat.Type.systemBars())
-        }
-    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -211,31 +166,11 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
     }
 
     val activeTab = uiState.activeTab
-    val activePdf = uiState.activePdf
 
-    if (activePdf != null) {
-        PdfViewerScreen(
-            pdfDoc = activePdf,
-            onClose = viewModel::closePdf
-        )
-        return
-    }
-
-    BackHandler(
-        enabled = activeSheet != ActiveSheet.NONE ||
-            uiState.contextElement != null ||
-            uiState.isOmniboxFocused ||
-            uiState.isImmersiveMode ||
-            (activeTab != null && !activeTab.isSpeedDial)
-    ) {
+    BackHandler(enabled = activeSheet != ActiveSheet.NONE || uiState.contextElement != null || (activeTab != null && !activeTab.isSpeedDial)) {
         when {
             uiState.contextElement != null -> viewModel.dismissContextMenu()
             activeSheet != ActiveSheet.NONE -> activeSheet = ActiveSheet.NONE
-            uiState.isOmniboxFocused -> {
-                focusManager.clearFocus()
-                viewModel.setOmniboxFocused(false)
-            }
-            uiState.isImmersiveMode -> viewModel.setImmersiveMode(false)
             else -> viewModel.goBack()
         }
     }
@@ -247,7 +182,7 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
-            if (!isFullScreenActive) {
+            if (!uiState.isFullScreen) {
                 OmniboxTopBar(
                     activeTab = activeTab,
                     accountState = accountState,
@@ -278,7 +213,7 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
             }
         },
         bottomBar = {
-            if (!isFullScreenActive) {
+            if (!uiState.isFullScreen) {
                 BrowserBottomBar(
                     activeTab = activeTab,
                     tabCount = uiState.tabs.size,
@@ -301,9 +236,9 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
                     activeTab = activeTab,
                     bookmarks = bookmarks,
                     offlineSites = offlineSites,
+                    preferences = preferences,
+                    companionStatus = uiState.companionStatus,
                     updateState = updateState,
-                    onAddShortcut = { showAddShortcutDialog = true },
-                    onDeleteShortcut = viewModel::deleteBookmark,
                     onOpenBookmark = { url -> viewModel.loadUrlInTab(activeTab?.id ?: return@SpeedDialWorkspace, url) },
                     onOpenOfflineSite = viewModel::openOfflineSite,
                     onSyncAllOffline = viewModel::syncAllOfflineSites,
@@ -318,67 +253,7 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
                     )
                 }
             }
-
-            if (uiState.isOmniboxFocused && !isFullScreenActive) {
-                OmniboxSuggestionsOverlay(
-                    query = uiState.omniboxInput,
-                    history = history,
-                    bookmarks = bookmarks,
-                    offlineSites = offlineSites,
-                    onSelectUrl = { url ->
-                        focusManager.clearFocus()
-                        viewModel.setOmniboxFocused(false)
-                        activeTab?.let { viewModel.loadUrlInTab(it.id, url) }
-                    },
-                    onPreDownloadUrl = { url ->
-                        focusManager.clearFocus()
-                        viewModel.setOmniboxFocused(false)
-                        viewModel.preDownloadAndOpen(url)
-                    },
-                    onSubmitQuery = {
-                        focusManager.clearFocus()
-                        viewModel.submitOmnibox(uiState.omniboxInput)
-                    },
-                    onDismiss = {
-                        focusManager.clearFocus()
-                        viewModel.setOmniboxFocused(false)
-                    }
-                )
-            }
-
-            if (uiState.isImmersiveMode && !uiState.isFullScreen) {
-                Surface(
-                    onClick = { viewModel.setImmersiveMode(false) },
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
-                    tonalElevation = 4.dp,
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(16.dp)
-                        .size(48.dp)
-                        .testTag("exit_fullscreen_button")
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Outlined.FullscreenExit,
-                            contentDescription = "Exit full screen",
-                            tint = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                }
-            }
         }
-    }
-
-    if (showAddShortcutDialog) {
-        AddShortcutDialog(
-            onAdd = { title, url ->
-                viewModel.addSpeedDialShortcut(title, url)
-                showAddShortcutDialog = false
-            },
-            onDismiss = { showAddShortcutDialog = false }
-        )
     }
 
     contentPermRequest?.let { req ->
@@ -432,12 +307,9 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
                 activeTab = activeTab,
                 accountState = accountState,
                 isBookmarked = isBookmarked,
-                isImmersiveMode = uiState.isImmersiveMode,
                 onToggleBookmark = viewModel::toggleCurrentBookmark,
                 onSaveSiteOffline = viewModel::downloadOrSyncActiveSite,
                 onToggleDesktopMode = viewModel::toggleDesktopMode,
-                onToggleImmersive = viewModel::toggleImmersiveMode,
-                onOpenPdfPicker = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
                 onFindInPage = viewModel::toggleFindBar,
                 onShare = viewModel::shareActivePage,
                 onOpenBookmarks = { activeSheet = ActiveSheet.BOOKMARKS },
@@ -457,7 +329,6 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
         ActiveSheet.HISTORY -> HistorySheet(
             history = history,
             onOpenUrl = { url -> activeTab?.let { viewModel.loadUrlInTab(it.id, url) } },
-            onPreDownloadUrl = viewModel::preDownloadAndOpen,
             onDeleteItem = viewModel::deleteHistoryItem,
             onClearAll = viewModel::clearHistory,
             onDismiss = { activeSheet = ActiveSheet.NONE }
@@ -467,7 +338,6 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
             offlineSites = offlineSites,
             onOpenDownload = viewModel::openDownload,
             onDeleteDownload = viewModel::deleteDownload,
-            onOpenPdfPicker = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
             onOpenOfflineSite = viewModel::openOfflineSite,
             onSyncAllOffline = viewModel::syncAllOfflineSites,
             onDeleteOfflineSite = viewModel::deleteOfflineSite,
@@ -727,9 +597,9 @@ private fun OmniboxTopBar(
                 ) {
                     Text(
                         text = if (activeTab.isSyncingOffline) {
-                            "Saving offline bundle..."
+                            "Fast Cache Active • Syncing latest page..."
                         } else {
-                            "Offline App Mode • Tap download icon to sync"
+                            "Fast Offline Cache • Synced"
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.secondary
@@ -878,84 +748,135 @@ private fun SpeedDialWorkspace(
     activeTab: BrowserTab?,
     bookmarks: List<BookmarkEntity>,
     offlineSites: List<OfflineSiteEntity>,
+    preferences: BrowserPreferences,
+    companionStatus: SheildlenzPolicyBridge.CompanionStatus,
     updateState: UpdateState,
-    onAddShortcut: () -> Unit,
-    onDeleteShortcut: (Long) -> Unit,
     onOpenBookmark: (String) -> Unit,
     onOpenOfflineSite: (OfflineSiteEntity) -> Unit,
     onSyncAllOffline: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
     val isIncognito = activeTab?.isIncognito == true
+    val primary = MaterialTheme.colorScheme.primary
+    val secondary = MaterialTheme.colorScheme.secondary
+    val bg = MaterialTheme.colorScheme.background
     val cachedSites = remember(offlineSites) {
-        offlineSites.filter { it.localHtmlPath.isNotBlank() }
+        offlineSites.filter { it.localHtmlPath.isNotBlank() && (it.isPinnedOffline || it.visitCount >= 2) }
     }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background),
+            .background(bg)
+            .drawBehind {
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(primary.copy(alpha = 0.14f), Color.Transparent),
+                        center = Offset(size.width * 0.15f, size.height * 0.12f),
+                        radius = size.width * 0.75f
+                    )
+                )
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(secondary.copy(alpha = 0.10f), Color.Transparent),
+                        center = Offset(size.width * 0.88f, size.height * 0.36f),
+                        radius = size.width * 0.6f
+                    )
+                )
+            },
         contentAlignment = Alignment.TopCenter
     ) {
         Column(
             modifier = Modifier
                 .widthIn(max = 640.dp)
                 .fillMaxSize()
-                .padding(horizontal = 20.dp, vertical = 18.dp)
+                .padding(horizontal = 16.dp, vertical = 16.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            Card(
+                shape = RoundedCornerShape(22.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)
+                ),
+                border = BorderStroke(
+                    1.dp,
+                    if (isIncognito) MaterialTheme.colorScheme.tertiary.copy(alpha = 0.5f)
+                    else MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f)
+                ),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = if (isIncognito) Icons.Rounded.PrivacyTip else Icons.Outlined.Shield,
-                        contentDescription = null,
-                        tint = if (isIncognito) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.secondary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Text(
-                        text = if (isIncognito) "Incognito" else stringResource(R.string.speed_dial_title),
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-                TextButton(
-                    onClick = onAddShortcut,
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("add_shortcut_button")
-                ) {
-                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Add")
+                Column(modifier = Modifier.padding(18.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (isIncognito) MaterialTheme.colorScheme.tertiary.copy(alpha = 0.16f)
+                                    else MaterialTheme.colorScheme.secondary.copy(alpha = 0.16f)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (isIncognito) Icons.Rounded.PrivacyTip else Icons.Outlined.Shield,
+                                contentDescription = null,
+                                tint = if (isIncognito) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.secondary
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (isIncognito) "Incognito Shield Active" else "SakeAura Browser",
+                                style = MaterialTheme.typography.headlineSmall
+                            )
+                            Text(
+                                text = "GeckoView Engine • Hidden-Proxy, Nudify & SafeSearch Locked",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        ShieldMetricPill(
+                            label = "${preferences.blockedThreatCount} Blocked",
+                            modifier = Modifier.weight(1f)
+                        )
+                        ShieldMetricPill(
+                            label = preferences.searchEngine.displayName,
+                            modifier = Modifier.weight(1.4f)
+                        )
+                    }
+                    if (companionStatus.isSignatureTrusted) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "Sheildlenz Companion Verified (${companionStatus.syncedDomainCount} synced rules)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
                 }
             }
 
             if (updateState is UpdateState.UpdateAvailable || updateState is UpdateState.ReadyToInstall) {
-                Spacer(Modifier.height(10.dp))
-                Surface(
+                Spacer(Modifier.height(12.dp))
+                Card(
                     onClick = onOpenSettings,
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .testTag("update_available_banner")
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
+                    modifier = Modifier.fillMaxWidth().testTag("update_available_banner")
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        modifier = Modifier.padding(14.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
                             text = if (updateState is UpdateState.UpdateAvailable) {
-                                "Update ${updateState.release.tagName} available"
+                                "Update ${updateState.release.tagName} available — tap to verify & install"
                             } else {
-                                "Update ${(updateState as UpdateState.ReadyToInstall).release.tagName} ready to install"
+                                "Update ${(updateState as UpdateState.ReadyToInstall).release.tagName} verified & ready — tap to install"
                             },
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary,
@@ -973,56 +894,41 @@ private fun SpeedDialWorkspace(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Offline Apps",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        text = "Fast Offline & Repeat Sites",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.padding(horizontal = 4.dp)
                     )
-                    TextButton(
-                        onClick = onSyncAllOffline,
-                        modifier = Modifier.heightIn(min = 48.dp)
-                    ) {
-                        Text("Sync")
+                    TextButton(onClick = onSyncAllOffline, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text("Sync All")
                     }
                 }
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    items(cachedSites.take(12), key = { it.normalizedUrl }) { site ->
-                        Surface(
+                    items(cachedSites.take(10), key = { it.normalizedUrl }) { site ->
+                        Card(
                             onClick = { onOpenOfflineSite(site) },
-                            shape = RoundedCornerShape(14.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.25f)),
-                            modifier = Modifier
-                                .width(148.dp)
-                                .heightIn(min = 60.dp)
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.secondary.copy(alpha = 0.10f)
+                            ),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.3f)),
+                            modifier = Modifier.width(156.dp).heightIn(min = 68.dp)
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.OfflinePin,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.secondary,
-                                    modifier = Modifier.size(18.dp)
+                            Column(modifier = Modifier.padding(10.dp)) {
+                                Text(
+                                    text = site.title,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
-                                Spacer(Modifier.width(8.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = site.title,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = "${site.sizeBytes / 1024} KB • Local",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1
-                                    )
-                                }
+                                Text(
+                                    text = "${site.visitCount} visits • Offline Synced",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                    maxLines = 1
+                                )
                             }
                         }
                     }
@@ -1030,290 +936,60 @@ private fun SpeedDialWorkspace(
             }
 
             Spacer(Modifier.height(16.dp))
+            Text(
+                text = stringResource(R.string.speed_dial_title),
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.padding(horizontal = 4.dp)
+            )
+            Spacer(Modifier.height(12.dp))
 
-            if (bookmarks.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.padding(24.dp)
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(minSize = 104.dp),
+                contentPadding = PaddingValues(bottom = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                items(bookmarks.take(12), key = { it.id }) { item ->
+                    Card(
+                        onClick = { onOpenBookmark(item.url) },
+                        shape = RoundedCornerShape(18.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f)
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 96.dp)
+                            .testTag("speed_dial_${item.title}")
                     ) {
-                        Box(
+                        Column(
                             modifier = Modifier
-                                .size(56.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)),
-                            contentAlignment = Alignment.Center
+                                .fillMaxSize()
+                                .padding(12.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
                         ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Language,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(26.dp)
-                            )
-                        }
-                        Text(
-                            text = "No shortcuts yet",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = "Add your own sites to keep Speed Dial clean.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        FilledTonalButton(
-                            onClick = onAddShortcut,
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("empty_add_shortcut_button")
-                        ) {
-                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Add site")
-                        }
-                    }
-                }
-            } else {
-                LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 112.dp),
-                    contentPadding = PaddingValues(bottom = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    items(bookmarks, key = { it.id }) { item ->
-                        val shortHost = remember(item.url) {
-                            runCatching { Uri.parse(item.url).host?.removePrefix("www.") }.getOrNull().orEmpty()
-                        }
-                        Card(
-                            onClick = { onOpenBookmark(item.url) },
-                            shape = RoundedCornerShape(16.dp),
-                            colors = CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 104.dp)
-                                .testTag("speed_dial_${item.title}")
-                        ) {
-                            Box(modifier = Modifier.fillMaxSize()) {
-                                IconButton(
-                                    onClick = { onDeleteShortcut(item.id) },
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .testTag("remove_shortcut_${item.id}")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Delete,
-                                        contentDescription = "Remove shortcut",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .align(Alignment.Center)
-                                        .padding(horizontal = 10.dp, vertical = 14.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.Center
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(38.dp)
-                                            .clip(CircleShape)
-                                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = item.title.take(1).uppercase(),
-                                            style = MaterialTheme.typography.titleMedium,
-                                            color = MaterialTheme.colorScheme.primary,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-                                    Spacer(Modifier.height(8.dp))
-                                    Text(
-                                        text = item.title,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        textAlign = TextAlign.Center
-                                    )
-                                    if (shortHost.isNotBlank()) {
-                                        Text(
-                                            text = shortHost,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            textAlign = TextAlign.Center
-                                        )
-                                    }
-                                }
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = item.title.take(1).uppercase(),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.Bold
+                                )
                             }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-private enum class SuggestionSource {
-    OFFLINE,
-    BOOKMARK,
-    HISTORY
-}
-
-private data class OmniboxSuggestion(
-    val title: String,
-    val url: String,
-    val source: SuggestionSource
-)
-
-@Composable
-private fun OmniboxSuggestionsOverlay(
-    query: String,
-    history: List<HistoryEntity>,
-    bookmarks: List<BookmarkEntity>,
-    offlineSites: List<OfflineSiteEntity>,
-    onSelectUrl: (String) -> Unit,
-    onPreDownloadUrl: (String) -> Unit,
-    onSubmitQuery: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    val trimmed = query.trim()
-    val suggestions = remember(trimmed, history, bookmarks, offlineSites) {
-        val combined = buildList {
-            offlineSites
-                .filter { it.localHtmlPath.isNotBlank() }
-                .forEach { add(OmniboxSuggestion(it.title, it.normalizedUrl, SuggestionSource.OFFLINE)) }
-            bookmarks.forEach { add(OmniboxSuggestion(it.title, it.url, SuggestionSource.BOOKMARK)) }
-            history.forEach { add(OmniboxSuggestion(it.title.ifBlank { it.url }, it.url, SuggestionSource.HISTORY)) }
-        }.distinctBy { it.url }
-
-        if (trimmed.isEmpty()) {
-            combined.take(10)
-        } else {
-            combined.filter {
-                it.title.contains(trimmed, ignoreCase = true) ||
-                    it.url.contains(trimmed, ignoreCase = true)
-            }.take(12)
-        }
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background.copy(alpha = 0.96f))
-            .clickable(onClick = onDismiss)
-    ) {
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxWidth()
-                .widthIn(max = 640.dp)
-                .align(Alignment.TopCenter)
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
-            if (trimmed.isNotEmpty()) {
-                item(key = "submit_query") {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 52.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .clickable(onClick = onSubmitQuery)
-                            .padding(horizontal = 12.dp, vertical = 8.dp)
-                            .testTag("omnibox_suggestion_go"),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Search,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(Modifier.width(12.dp))
-                        Text(
-                            text = trimmed,
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.primary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                    HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
-                }
-            }
-
-            if (suggestions.isEmpty() && trimmed.isEmpty()) {
-                item(key = "empty_hint") {
-                    Text(
-                        text = "Type a URL or search query. Visited URLs will appear here.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 18.dp)
-                    )
-                }
-            } else {
-                items(suggestions, key = { "${it.source}_${it.url}" }) { item ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 56.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .clickable { onSelectUrl(item.url) }
-                            .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp)
-                            .testTag("omnibox_suggestion_item"),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = when (item.source) {
-                                SuggestionSource.OFFLINE -> Icons.Filled.OfflinePin
-                                SuggestionSource.BOOKMARK -> Icons.Outlined.Bookmark
-                                SuggestionSource.HISTORY -> Icons.Outlined.History
-                            },
-                            contentDescription = null,
-                            tint = when (item.source) {
-                                SuggestionSource.OFFLINE -> MaterialTheme.colorScheme.secondary
-                                SuggestionSource.BOOKMARK -> MaterialTheme.colorScheme.primary
-                                SuggestionSource.HISTORY -> MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
+                            Spacer(Modifier.height(8.dp))
                             Text(
                                 text = item.title,
-                                style = MaterialTheme.typography.bodyLarge,
+                                style = MaterialTheme.typography.labelMedium,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = item.url,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        IconButton(onClick = { onPreDownloadUrl(item.url) }) {
-                            Icon(
-                                imageVector = Icons.Outlined.DownloadForOffline,
-                                contentDescription = "Save page offline",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(20.dp)
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center
                             )
                         }
                     }
@@ -1324,66 +1000,20 @@ private fun OmniboxSuggestionsOverlay(
 }
 
 @Composable
-private fun AddShortcutDialog(
-    onAdd: (String, String) -> Unit,
-    onDismiss: () -> Unit
-) {
-    var title by remember { mutableStateOf("") }
-    var url by remember { mutableStateOf("") }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Add shortcut") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(
-                    value = title,
-                    onValueChange = { title = it },
-                    label = { Text("Name (optional)") },
-                    singleLine = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("shortcut_title_input")
-                )
-                OutlinedTextField(
-                    value = url,
-                    onValueChange = { url = it },
-                    label = { Text("Website URL") },
-                    placeholder = { Text("example.com") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("shortcut_url_input")
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onAdd(title, url) },
-                enabled = url.isNotBlank(),
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag("shortcut_save_button")
-            ) {
-                Text("Add")
-            }
-        },
-        dismissButton = {
-            TextButton(
-                onClick = onDismiss,
-                modifier = Modifier.heightIn(min = 48.dp)
-            ) {
-                Text("Cancel")
-            }
-        }
-    )
-}
-
-private tailrec fun Context.findActivity(): Activity? = when (this) {
-    is Activity -> this
-    is ContextWrapper -> baseContext.findActivity()
-    else -> null
+private fun ShieldMetricPill(label: String, modifier: Modifier = Modifier) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+        modifier = modifier
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+        )
+    }
 }
 
 @Composable
