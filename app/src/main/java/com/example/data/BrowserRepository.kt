@@ -17,7 +17,7 @@ data class BrowserPreferences(
     val searchEngine: SearchEngine = SearchEngine.GOOGLE,
     val desktopModeByDefault: Boolean = false,
     val autoCheckUpdates: Boolean = true,
-    val autoCacheRepeatVisits: Boolean = true,
+    val autoCacheRepeatVisits: Boolean = false,
     val offlineFullBundle: Boolean = true,
     val blockedThreatCount: Int = 0
 )
@@ -52,7 +52,7 @@ class BrowserRepository(private val context: Context) {
             searchEngine = engine,
             desktopModeByDefault = prefs[Keys.DESKTOP_MODE] ?: false,
             autoCheckUpdates = prefs[Keys.AUTO_CHECK_UPDATES] ?: true,
-            autoCacheRepeatVisits = prefs[Keys.AUTO_CACHE_REPEAT] ?: true,
+            autoCacheRepeatVisits = prefs[Keys.AUTO_CACHE_REPEAT] ?: false,
             offlineFullBundle = prefs[Keys.OFFLINE_FULL_BUNDLE] ?: true,
             blockedThreatCount = prefs[Keys.BLOCKED_COUNT] ?: 0
         )
@@ -64,15 +64,18 @@ class BrowserRepository(private val context: Context) {
     val offlineSites: Flow<List<OfflineSiteEntity>> get() = dao.observeOfflineSites()
 
     suspend fun ensureDefaultSpeedDials() {
-        if (dao.getBookmarkCount() == 0) {
-            dao.insertBookmarks(
-                listOf(
-                    BookmarkEntity(title = "Google", url = "https://www.google.com/?safe=active", isSpeedDial = true),
-                    BookmarkEntity(title = "Wikipedia", url = "https://www.wikipedia.org/", isSpeedDial = true),
-                    BookmarkEntity(title = "GitHub", url = "https://github.com/Ahsantcr/sakeAura", isSpeedDial = true),
-                    BookmarkEntity(title = "Docs", url = "https://docs.google.com/", isSpeedDial = true),
-                    BookmarkEntity(title = "Khan Academy", url = "https://www.khanacademy.org/", isSpeedDial = true),
-                    BookmarkEntity(title = "MDN Web", url = "https://developer.mozilla.org/", isSpeedDial = true)
+        // Intentionally empty: Speed Dial stays clean until the user adds their own shortcuts.
+    }
+
+    suspend fun addSpeedDialShortcut(title: String, url: String) {
+        if (url.isBlank()) return
+        val existing = dao.getBookmarkByUrl(url)
+        if (existing == null) {
+            dao.insertBookmark(
+                BookmarkEntity(
+                    title = title.ifBlank { url }.take(80),
+                    url = url,
+                    isSpeedDial = true
                 )
             )
         }

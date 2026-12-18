@@ -80,16 +80,20 @@ object GeckoEngineProvider {
             }
         }
 
-        rt.webExtensionController
-            .ensureBuiltIn(EXTENSION_LOCATION, EXTENSION_ID)
-            .accept(
-                { extension ->
-                    extension?.setMessageDelegate(messageDelegate, NATIVE_APP_ID)
-                },
-                { error ->
-                    Log.w(TAG, "Failed to install built-in SakeAura Guard extension", error)
-                }
-            )
+        runCatching {
+            rt.webExtensionController
+                .ensureBuiltIn(EXTENSION_LOCATION, EXTENSION_ID)
+                .accept(
+                    { extension ->
+                        runCatching { extension?.setMessageDelegate(messageDelegate, NATIVE_APP_ID) }
+                    },
+                    { error ->
+                        Log.w(TAG, "Failed to install built-in SakeAura Guard extension", error)
+                    }
+                )
+        }.onFailure { err ->
+            Log.w(TAG, "WebExtension init skipped on this runtime", err)
+        }
 
         return rt
     }
