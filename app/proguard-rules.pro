@@ -29,4 +29,4 @@
 -dontwarn androidx.credentials.**
 -dontwarn com.google.android.gms.**
 -dontwarn io.grpc.**
-
+-dontwarn java.beans.**
