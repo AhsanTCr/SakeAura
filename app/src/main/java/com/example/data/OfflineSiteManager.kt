@@ -5,7 +5,6 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
-import android.util.Base64
 import com.example.shield.ProxyAndSafetyDetector
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -16,11 +15,14 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -28,7 +30,7 @@ import java.util.concurrent.atomic.AtomicLong
 data class SyncSiteOutcome(
     val entity: OfflineSiteEntity,
     val contentChanged: Boolean,
-    val htmlBytes: ByteArray,
+    val localFileUri: String,
     val bundledAssetCount: Int = 0
 )
 
@@ -40,6 +42,7 @@ class OfflineSiteManager(
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true)
+        .followSslRedirects(true)
         .build()
 
     private val assetClient = client.newBuilder()
@@ -54,7 +57,12 @@ class OfflineSiteManager(
     fun normalizeUrl(rawUrl: String): String {
         val trimmed = rawUrl.trim()
         if (trimmed.isBlank()) return ""
-        val withoutFragment = trimmed.substringBefore('#')
+        val withScheme = if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
+            trimmed
+        } else {
+            "https://$trimmed"
+        }
+        val withoutFragment = withScheme.substringBefore('#')
         val parsed = runCatching { Uri.parse(withoutFragment) }.getOrNull() ?: return withoutFragment
         val scheme = parsed.scheme?.lowercase(Locale.US) ?: return withoutFragment
         val host = parsed.host?.lowercase(Locale.US) ?: return withoutFragment
@@ -78,18 +86,23 @@ class OfflineSiteManager(
         return true
     }
 
+    fun isOfflineBundleFileUri(uri: String): Boolean {
+        if (!uri.startsWith("file:", ignoreCase = true)) return false
+        val offlinePrefix = offlineDir.toURI().toString().lowercase(Locale.US)
+        return uri.lowercase(Locale.US).startsWith(offlinePrefix)
+    }
+
+    fun resolveLocalFileUri(site: OfflineSiteEntity): String? {
+        if (site.localHtmlPath.isBlank()) return null
+        val file = File(site.localHtmlPath)
+        return if (file.exists() && file.length() > 0L) file.toURI().toString() else null
+    }
+
     suspend fun getCachedSite(rawUrl: String): OfflineSiteEntity? {
         val key = normalizeUrl(rawUrl)
         if (key.isBlank()) return null
         val entity = repository.getOfflineSite(key) ?: return null
-        val file = File(entity.localHtmlPath)
-        return if (file.exists() && file.length() > 0L) entity else null
-    }
-
-    fun readCachedHtmlBytes(site: OfflineSiteEntity): ByteArray? {
-        val file = File(site.localHtmlPath)
-        if (!file.exists() || file.length() == 0L) return null
-        return runCatching { file.readBytes() }.getOrNull()
+        return if (resolveLocalFileUri(entity) != null) entity else null
     }
 
     suspend fun downloadAndCacheSite(
@@ -120,6 +133,7 @@ class OfflineSiteManager(
                 .url(normalized)
                 .header("User-Agent", ua)
                 .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .header("Accept-Language", "en-US,en;q=0.9")
                 .build()
 
             client.newCall(req).execute().use { resp ->
@@ -139,14 +153,28 @@ class OfflineSiteManager(
                     error("NON_HTML:$contentType")
                 }
 
-                val rawHtml = resp.body?.string() ?: error("Empty page body.")
+                val rawHtmlBytes = resp.body?.let { readLimitedBytes(it.byteStream(), MAX_HTML_BYTES) }
+                    ?: error("Empty or oversized page body.")
+                val rawHtml = String(rawHtmlBytes, StandardCharsets.UTF_8)
+
+                val siteKey = sha256Hex(normalized.toByteArray(StandardCharsets.UTF_8)).take(32)
+                val siteDir = File(offlineDir, siteKey)
+                val assetsDir = File(siteDir, "assets")
+                // Stage assets cleanly into a temp folder, then swap only on success
+                val stagingDir = File(offlineDir, "${siteKey}_tmp")
+                if (stagingDir.exists()) stagingDir.deleteRecursively()
+                val stagingAssetsDir = File(stagingDir, "assets").apply { mkdirs() }
+
                 var bundledCount = 0
+                val totalBundleBytes = AtomicLong(rawHtmlBytes.size.toLong())
                 val bundledHtml = if (includeFullAssets && !contentType.contains("text/plain")) {
-                    val result = bundleHtmlAssets(
+                    val result = bundleHtmlAssetsToFiles(
                         rawHtml = rawHtml,
                         baseUrl = finalUrl,
                         userAgent = ua,
                         extraBlockedDomains = extraBlockedDomains,
+                        assetsDir = stagingAssetsDir,
+                        totalBundleBytes = totalBundleBytes,
                         onProgress = onProgress
                     )
                     bundledCount = result.second
@@ -155,63 +183,80 @@ class OfflineSiteManager(
                     rawHtml
                 }
 
-                onProgress?.invoke("Saving instant offline bundle…", 94)
-                val preparedHtml = injectBaseHref(bundledHtml, finalUrl)
+                onProgress?.invoke("Finalizing offline app bundle…", 94)
+                val preparedHtml = injectOfflineMetaAndBase(bundledHtml, finalUrl)
                 val htmlBytes = preparedHtml.toByteArray(StandardCharsets.UTF_8)
                 val newHash = sha256Hex(htmlBytes)
 
-                val existing = repository.getOfflineSite(normalized)
-                val file = File(offlineDir, "${sha256Hex(normalized.toByteArray(StandardCharsets.UTF_8))}.html")
-                file.writeBytes(htmlBytes)
+                val stagedIndex = File(stagingDir, "index.html")
+                stagedIndex.writeBytes(htmlBytes)
 
+                // Atomically swap staging directory into final bundle directory
+                if (siteDir.exists()) siteDir.deleteRecursively()
+                if (!stagingDir.renameTo(siteDir)) {
+                    stagingDir.copyRecursively(siteDir, overwrite = true)
+                    stagingDir.deleteRecursively()
+                }
+                val finalIndex = File(siteDir, "index.html")
+                // Remove old legacy single-file snapshot if present
+                runCatching {
+                    val legacyFile = File(offlineDir, "${sha256Hex(normalized.toByteArray(StandardCharsets.UTF_8))}.html")
+                    if (legacyFile.exists()) legacyFile.delete()
+                }
+
+                val existing = repository.getOfflineSite(normalized)
                 val extractedTitle = extractTitle(rawHtml)
                 val resolvedTitle = extractedTitle
                     ?.takeIf { it.isNotBlank() }
                     ?: titleHint?.takeIf { it.isNotBlank() }
                     ?: (Uri.parse(normalized).host ?: normalized)
 
+                val finalSizeBytes = directorySizeBytes(siteDir).coerceAtLeast(htmlBytes.size.toLong())
                 val host = Uri.parse(normalized).host.orEmpty().removePrefix("www.")
                 val updated = OfflineSiteEntity(
                     normalizedUrl = normalized,
                     host = host,
                     title = resolvedTitle.take(120),
-                    localHtmlPath = file.absolutePath,
+                    localHtmlPath = finalIndex.absolutePath,
                     visitCount = existing?.visitCount ?: 1,
                     isPinnedOffline = (existing?.isPinnedOffline == true) || pinOffline,
                     lastSyncedAt = System.currentTimeMillis(),
-                    sizeBytes = htmlBytes.size.toLong(),
+                    sizeBytes = finalSizeBytes,
                     contentHash = newHash
                 )
                 repository.upsertOfflineSite(updated)
+
                 onProgress?.invoke(
-                    if (bundledCount > 0) "Saved with $bundledCount bundled assets (${htmlBytes.size / 1024} KB)"
-                    else "Saved offline (${htmlBytes.size / 1024} KB)",
+                    if (bundledCount > 0) "Saved ($bundledCount assets, ${finalSizeBytes / 1024} KB)"
+                    else "Saved offline (${finalSizeBytes / 1024} KB)",
                     100
                 )
 
                 SyncSiteOutcome(
                     entity = updated,
                     contentChanged = existing != null && existing.contentHash.isNotBlank() && existing.contentHash != newHash,
-                    htmlBytes = htmlBytes,
+                    localFileUri = finalIndex.toURI().toString(),
                     bundledAssetCount = bundledCount
                 )
             }
         }
     }
 
-    private suspend fun bundleHtmlAssets(
+    private suspend fun bundleHtmlAssetsToFiles(
         rawHtml: String,
         baseUrl: String,
         userAgent: String,
         extraBlockedDomains: Set<String>,
+        assetsDir: File,
+        totalBundleBytes: AtomicLong,
         onProgress: ((stage: String, percent: Int) -> Unit)?
     ): Pair<String, Int> = coroutineScope {
-        val totalBudgetBytes = AtomicLong(rawHtml.length.toLong())
         val bundledCount = AtomicInteger(0)
-        val fetchedAssetCounter = AtomicInteger(0)
+        val assetCounter = AtomicInteger(0)
+        val fileIndexCounter = AtomicInteger(0)
         val semaphore = Semaphore(MAX_CONCURRENT_ASSETS)
+        val urlToRelPath = ConcurrentHashMap<String, String>()
 
-        // 1. Collect stylesheet <link>, icon <link>, and <img src/data-src> URLs
         val stylesheetTags = STYLESHEET_LINK_REGEX.findAll(rawHtml).toList().take(MAX_STYLESHEETS)
         val iconTags = ICON_LINK_REGEX.findAll(rawHtml).toList().take(3)
         val imgTags = IMG_TAG_REGEX.findAll(rawHtml).toList().take(MAX_IMAGES)
@@ -225,40 +270,80 @@ class OfflineSiteManager(
             onProgress?.invoke(label, pct)
         }
 
-        // Fetch stylesheets in parallel and inline CSS + CSS url(...) references
+        suspend fun saveAssetToDisk(
+            url: String,
+            referer: String,
+            maxBytes: Int,
+            fallbackExt: String
+        ): String? {
+            urlToRelPath[url]?.let { return it }
+            if (ProxyAndSafetyDetector.evaluateUrl(url, extraBlockedDomains).isBlocked) return null
+            if (assetCounter.get() >= MAX_TOTAL_ASSETS || totalBundleBytes.get() >= MAX_BUNDLE_BYTES) {
+                return null
+            }
+            val result = semaphore.withPermit {
+                runCatching {
+                    val req = Request.Builder()
+                        .url(url)
+                        .header("User-Agent", userAgent)
+                        .header("Referer", referer)
+                        .build()
+                    assetClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use null
+                        if (ProxyAndSafetyDetector.evaluateUrl(resp.request.url.toString(), extraBlockedDomains).isBlocked) {
+                            return@use null
+                        }
+                        val body = resp.body ?: return@use null
+                        if (body.contentLength() > maxBytes) return@use null
+                        val bytes = readLimitedBytes(body.byteStream(), maxBytes) ?: return@use null
+                        if (bytes.isEmpty()) return@use null
+                        if (totalBundleBytes.get() + bytes.size > MAX_BUNDLE_BYTES) return@use null
+
+                        val mime = resp.header("Content-Type")?.substringBefore(';')?.trim().orEmpty()
+                        val ext = extensionForMimeOrUrl(mime, url, fallbackExt)
+                        val name = "a_${fileIndexCounter.incrementAndGet()}.$ext"
+                        val outFile = File(assetsDir, name)
+                        outFile.writeBytes(bytes)
+                        totalBundleBytes.addAndGet(bytes.size.toLong())
+                        assetCounter.incrementAndGet()
+                        bundledCount.incrementAndGet()
+                        "assets/$name"
+                    }
+                }.getOrNull()
+            }
+            if (result != null) urlToRelPath[url] = result
+            return result
+        }
+
+        // 1. Download stylesheets & rewrite CSS url(...) assets into sibling files
         val styleReplacements = stylesheetTags.mapNotNull { match ->
             val tag = match.value
             val href = extractAttr(tag, "href") ?: return@mapNotNull null
             val resolved = resolveUrl(baseUrl, href) ?: return@mapNotNull null
             async {
-                if (fetchedAssetCounter.get() >= MAX_TOTAL_ASSETS ||
-                    totalBudgetBytes.get() >= MAX_BUNDLE_BYTES
-                ) {
-                    reportAssetProgress("Finalizing bundle…")
+                if (assetCounter.get() >= MAX_TOTAL_ASSETS || totalBundleBytes.get() >= MAX_BUNDLE_BYTES) {
+                    reportAssetProgress("Finalizing styles…")
                     return@async null
                 }
                 val cssText = semaphore.withPermit {
                     fetchTextAsset(resolved, userAgent, baseUrl, extraBlockedDomains, MAX_CSS_BYTES)
                 }
-                reportAssetProgress("Bundling styles & assets (${completedWork.get()}/$totalWork)…")
+                reportAssetProgress("Bundling styles (${completedWork.get()}/$totalWork)…")
                 if (cssText == null) return@async null
 
-                val inlinedCss = inlineCssUrls(
+                val rewrittenCss = rewriteCssUrlsToLocal(
                     css = cssText,
                     cssBaseUrl = resolved,
-                    userAgent = userAgent,
-                    extraBlockedDomains = extraBlockedDomains,
-                    totalBudgetBytes = totalBudgetBytes,
-                    fetchedAssetCounter = fetchedAssetCounter,
-                    bundledCount = bundledCount,
-                    semaphore = semaphore
+                    saveAsset = { assetUrl -> saveAssetToDisk(assetUrl, resolved, MAX_CSS_ASSET_BYTES, "bin") }
                 )
-                val safeCss = inlinedCss.replace("</style", "<\\/style", ignoreCase = true)
-                val bytesAdded = safeCss.length.toLong()
-                if (totalBudgetBytes.addAndGet(bytesAdded) > MAX_BUNDLE_BYTES) return@async null
-                fetchedAssetCounter.incrementAndGet()
+                val cssName = "s_${fileIndexCounter.incrementAndGet()}.css"
+                val cssFile = File(assetsDir, cssName)
+                val cssBytes = rewrittenCss.toByteArray(StandardCharsets.UTF_8)
+                if (totalBundleBytes.addAndGet(cssBytes.size.toLong()) > MAX_BUNDLE_BYTES) return@async null
+                cssFile.writeBytes(cssBytes)
+                assetCounter.incrementAndGet()
                 bundledCount.incrementAndGet()
-                tag to "<style data-sakeaura-bundled=\"1\">$safeCss</style>"
+                tag to replaceAttr(tag, "href", "assets/$cssName")
             }
         }.awaitAll().filterNotNull()
 
@@ -267,28 +352,16 @@ class OfflineSiteManager(
             html = html.replaceFirst(orig, repl)
         }
 
-        // Fetch favicon(s) and inline as data URI
+        // 2. Download favicon(s)
         val iconReplacements = iconTags.mapNotNull { match ->
             val tag = match.value
             val href = extractAttr(tag, "href") ?: return@mapNotNull null
-            if (href.startsWith("data:", ignoreCase = true)) return@mapNotNull null
             val resolved = resolveUrl(baseUrl, href) ?: return@mapNotNull null
             async {
-                val dataUri = semaphore.withPermit {
-                    fetchAsDataUri(
-                        url = resolved,
-                        userAgent = userAgent,
-                        referer = baseUrl,
-                        extraBlockedDomains = extraBlockedDomains,
-                        maxBytes = MAX_ICON_BYTES,
-                        totalBudgetBytes = totalBudgetBytes,
-                        fetchedAssetCounter = fetchedAssetCounter
-                    )
-                }
-                reportAssetProgress("Bundling page icon…")
-                if (dataUri == null) return@async null
-                bundledCount.incrementAndGet()
-                tag to replaceAttr(tag, "href", dataUri)
+                val localPath = saveAssetToDisk(resolved, baseUrl, MAX_ICON_BYTES, "ico")
+                reportAssetProgress("Bundling icon…")
+                if (localPath == null) return@async null
+                tag to replaceAttr(tag, "href", localPath)
             }
         }.awaitAll().filterNotNull()
 
@@ -296,8 +369,7 @@ class OfflineSiteManager(
             html = html.replaceFirst(orig, repl)
         }
 
-        // Fetch images in parallel and inline as Base64 data URIs
-        val imgCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+        // 3. Download images into local assets/ files (zero Base64 bloat!)
         val imgReplacements = imgTags.mapNotNull { match ->
             val tag = match.value
             val rawSrc = extractAttr(tag, "src")?.takeIf { it.isNotBlank() && !it.startsWith("data:", true) }
@@ -305,34 +377,14 @@ class OfflineSiteManager(
                 ?: return@mapNotNull null
             val resolved = resolveUrl(baseUrl, rawSrc) ?: return@mapNotNull null
             async {
-                if (fetchedAssetCounter.get() >= MAX_TOTAL_ASSETS ||
-                    totalBudgetBytes.get() >= MAX_BUNDLE_BYTES
-                ) {
-                    reportAssetProgress("Wrapping up images…")
-                    return@async null
-                }
-                val dataUri = imgCache[resolved] ?: semaphore.withPermit {
-                    fetchAsDataUri(
-                        url = resolved,
-                        userAgent = userAgent,
-                        referer = baseUrl,
-                        extraBlockedDomains = extraBlockedDomains,
-                        maxBytes = MAX_ASSET_BYTES,
-                        totalBudgetBytes = totalBudgetBytes,
-                        fetchedAssetCounter = fetchedAssetCounter
-                    )
-                }?.also { imgCache[resolved] = it }
-
+                val localPath = saveAssetToDisk(resolved, baseUrl, MAX_ASSET_BYTES, "img")
                 reportAssetProgress("Bundling images (${completedWork.get()}/$totalWork)…")
-                if (dataUri == null) return@async null
-                bundledCount.incrementAndGet()
-
+                if (localPath == null) return@async null
                 var updatedTag = if (extractAttr(tag, "src") != null) {
-                    replaceAttr(tag, "src", dataUri)
+                    replaceAttr(tag, "src", localPath)
                 } else {
-                    tag.replaceFirst("<img", "<img src=\"$dataUri\"", ignoreCase = true)
+                    tag.replaceFirst("<img", "<img src=\"$localPath\"", ignoreCase = true)
                 }
-                // Strip srcset so GeckoView immediately displays the bundled data URI offline
                 updatedTag = SRCSET_ATTR_REGEX.replace(updatedTag, "")
                 tag to updatedTag
             }
@@ -345,15 +397,10 @@ class OfflineSiteManager(
         html to bundledCount.get()
     }
 
-    private suspend fun inlineCssUrls(
+    private suspend fun rewriteCssUrlsToLocal(
         css: String,
         cssBaseUrl: String,
-        userAgent: String,
-        extraBlockedDomains: Set<String>,
-        totalBudgetBytes: AtomicLong,
-        fetchedAssetCounter: AtomicInteger,
-        bundledCount: AtomicInteger,
-        semaphore: Semaphore
+        saveAsset: suspend (String) -> String?
     ): String = coroutineScope {
         val matches = CSS_URL_REGEX.findAll(css).toList().take(MAX_CSS_SUB_ASSETS)
         if (matches.isEmpty()) return@coroutineScope css
@@ -365,24 +412,10 @@ class OfflineSiteManager(
             }
             val resolved = resolveUrl(cssBaseUrl, rawUrl) ?: return@mapNotNull null
             async {
-                if (fetchedAssetCounter.get() >= MAX_TOTAL_ASSETS ||
-                    totalBudgetBytes.get() >= MAX_BUNDLE_BYTES
-                ) {
-                    return@async null
-                }
-                val dataUri = semaphore.withPermit {
-                    fetchAsDataUri(
-                        url = resolved,
-                        userAgent = userAgent,
-                        referer = cssBaseUrl,
-                        extraBlockedDomains = extraBlockedDomains,
-                        maxBytes = MAX_CSS_ASSET_BYTES,
-                        totalBudgetBytes = totalBudgetBytes,
-                        fetchedAssetCounter = fetchedAssetCounter
-                    )
-                } ?: return@async null
-                bundledCount.incrementAndGet()
-                m.value to "url(\"$dataUri\")"
+                val relPath = saveAsset(resolved) ?: return@async null
+                // CSS file lives inside assets/, so strip "assets/" prefix for sibling paths
+                val cssRelative = relPath.removePrefix("assets/")
+                m.value to "url(\"$cssRelative\")"
             }
         }.awaitAll().filterNotNull()
 
@@ -420,55 +453,8 @@ class OfflineSiteManager(
         }.getOrNull()
     }
 
-    private fun fetchAsDataUri(
-        url: String,
-        userAgent: String,
-        referer: String,
-        extraBlockedDomains: Set<String>,
-        maxBytes: Int,
-        totalBudgetBytes: AtomicLong,
-        fetchedAssetCounter: AtomicInteger
-    ): String? {
-        if (ProxyAndSafetyDetector.evaluateUrl(url, extraBlockedDomains).isBlocked) return null
-        if (totalBudgetBytes.get() >= MAX_BUNDLE_BYTES || fetchedAssetCounter.get() >= MAX_TOTAL_ASSETS) {
-            return null
-        }
-        return runCatching {
-            val req = Request.Builder()
-                .url(url)
-                .header("User-Agent", userAgent)
-                .header("Referer", referer)
-                .build()
-            assetClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
-                if (ProxyAndSafetyDetector.evaluateUrl(resp.request.url.toString(), extraBlockedDomains).isBlocked) {
-                    return@use null
-                }
-                val body = resp.body ?: return@use null
-                val declaredLength = body.contentLength()
-                if (declaredLength > maxBytes) return@use null
-                val bytes = readLimitedBytes(body.byteStream(), maxBytes) ?: return@use null
-                if (bytes.isEmpty()) return@use null
-
-                val estimatedBase64Len = (bytes.size * 4L) / 3L + 64L
-                if (totalBudgetBytes.get() + estimatedBase64Len > MAX_BUNDLE_BYTES) return@use null
-
-                val mime = resp.header("Content-Type")
-                    ?.substringBefore(';')
-                    ?.trim()
-                    ?.takeIf { it.contains('/') }
-                    ?: guessMimeType(url)
-
-                totalBudgetBytes.addAndGet(estimatedBase64Len)
-                fetchedAssetCounter.incrementAndGet()
-                val encoded = Base64.encodeToString(bytes, Base64.NO_WRAP)
-                "data:$mime;base64,$encoded"
-            }
-        }.getOrNull()
-    }
-
-    private fun readLimitedBytes(input: java.io.InputStream, maxBytes: Int): ByteArray? {
-        val out = java.io.ByteArrayOutputStream()
+    private fun readLimitedBytes(input: InputStream, maxBytes: Int): ByteArray? {
+        val out = ByteArrayOutputStream()
         val buf = ByteArray(8192)
         var total = 0
         while (true) {
@@ -481,12 +467,32 @@ class OfflineSiteManager(
         return out.toByteArray()
     }
 
+    private fun directorySizeBytes(dir: File): Long {
+        if (!dir.exists()) return 0L
+        var sum = 0L
+        dir.walkTopDown().forEach { f ->
+            if (f.isFile) sum += f.length()
+        }
+        return sum
+    }
+
+    suspend fun recordVisitOnly(
+        rawUrl: String,
+        titleHint: String?
+    ) = withContext(Dispatchers.IO) {
+        if (!isSuitableForHtmlSnapshot(rawUrl)) return@withContext
+        val normalized = normalizeUrl(rawUrl)
+        if (normalized.isBlank()) return@withContext
+        val existing = repository.getOfflineSite(normalized) ?: return@withContext
+        repository.upsertOfflineSite(existing.copy(visitCount = existing.visitCount + 1))
+    }
+
     suspend fun recordVisitAndAutoSync(
         rawUrl: String,
         titleHint: String?,
         desktopMode: Boolean,
         extraBlockedDomains: Set<String>,
-        autoCacheEnabled: Boolean = true,
+        autoCacheEnabled: Boolean = false,
         includeFullAssets: Boolean = true
     ): SyncSiteOutcome? = withContext(Dispatchers.IO) {
         if (!isSuitableForHtmlSnapshot(rawUrl)) return@withContext null
@@ -510,8 +516,8 @@ class OfflineSiteManager(
         )
         repository.upsertOfflineSite(placeholder)
 
-        val shouldCache = placeholder.isPinnedOffline || (autoCacheEnabled && nextVisits >= 2)
-        if (shouldCache && isNetworkAvailable()) {
+        // Only auto-download in background when user explicitly turned on Auto-cache repeat visits
+        if (autoCacheEnabled && (placeholder.isPinnedOffline || nextVisits >= 2) && isNetworkAvailable()) {
             return@withContext downloadAndCacheSite(
                 rawUrl = normalized,
                 titleHint = titleHint,
@@ -547,16 +553,22 @@ class OfflineSiteManager(
 
     suspend fun deleteOfflineSite(site: OfflineSiteEntity) = withContext(Dispatchers.IO) {
         if (site.localHtmlPath.isNotBlank()) {
-            runCatching { File(site.localHtmlPath).delete() }
+            runCatching {
+                val f = File(site.localHtmlPath)
+                if (f.name == "index.html" && f.parentFile?.parentFile == offlineDir) {
+                    f.parentFile?.deleteRecursively()
+                } else {
+                    f.delete()
+                }
+            }
         }
         repository.deleteOfflineSite(site.normalizedUrl)
     }
 
     suspend fun clearAllOfflineSites(): Long = withContext(Dispatchers.IO) {
-        var freedBytes = 0L
+        val freedBytes = directorySizeBytes(offlineDir)
         offlineDir.listFiles()?.forEach { f ->
-            freedBytes += f.length()
-            runCatching { f.delete() }
+            runCatching { f.deleteRecursively() }
         }
         repository.clearAllOfflineSites()
         freedBytes
@@ -592,20 +604,23 @@ class OfflineSiteManager(
         }.getOrNull()
     }
 
-    internal fun guessMimeType(url: String): String {
-        val clean = url.substringBefore('?').substringBefore('#').lowercase(Locale.US)
-        return when {
-            clean.endsWith(".png") -> "image/png"
-            clean.endsWith(".jpg") || clean.endsWith(".jpeg") -> "image/jpeg"
-            clean.endsWith(".webp") -> "image/webp"
-            clean.endsWith(".gif") -> "image/gif"
-            clean.endsWith(".svg") -> "image/svg+xml"
-            clean.endsWith(".ico") -> "image/x-icon"
-            clean.endsWith(".woff2") -> "font/woff2"
-            clean.endsWith(".woff") -> "font/woff"
-            clean.endsWith(".ttf") -> "font/ttf"
-            else -> "application/octet-stream"
+    internal fun extensionForMimeOrUrl(mime: String, url: String, fallback: String): String {
+        val m = mime.lowercase(Locale.US)
+        when {
+            m.contains("png") -> return "png"
+            m.contains("jpeg") || m.contains("jpg") -> return "jpg"
+            m.contains("webp") -> return "webp"
+            m.contains("gif") -> return "gif"
+            m.contains("svg") -> return "svg"
+            m.contains("icon") -> return "ico"
+            m.contains("woff2") -> return "woff2"
+            m.contains("woff") -> return "woff"
+            m.contains("ttf") -> return "ttf"
+            m.contains("css") -> return "css"
         }
+        val clean = url.substringBefore('?').substringBefore('#').lowercase(Locale.US)
+        val ext = clean.substringAfterLast('.', "")
+        return if (ext.length in 2..5 && ext.all { it.isLetterOrDigit() }) ext else fallback
     }
 
     private fun extractAttr(tag: String, attrName: String): String? {
@@ -629,16 +644,19 @@ class OfflineSiteManager(
         return tag.substring(0, match.range.first) + replacement + tag.substring(match.range.last + 1)
     }
 
-    private fun injectBaseHref(html: String, baseUrl: String): String {
-        if (html.contains("<base ", ignoreCase = true)) return html
-        val safeBase = baseUrl.replace("\"", "&quot;")
-        val baseTag = "<base href=\"$safeBase\">"
-        val headRegex = Regex("<head(\\s[^>]*)?>", RegexOption.IGNORE_CASE)
-        val match = headRegex.find(html)
-        return if (match != null) {
-            html.substring(0, match.range.last + 1) + baseTag + html.substring(match.range.last + 1)
+    private fun injectOfflineMetaAndBase(html: String, baseUrl: String): String {
+        // Keep relative ./assets/ paths resolving locally (do NOT inject remote <base href> which would break local assets!)
+        val metaMarker = "<!-- sakeaura-origin: ${baseUrl.replace("-->", "")} -->"
+        return if (html.contains("<head", ignoreCase = true)) {
+            val headRegex = Regex("<head(\\s[^>]*)?>", RegexOption.IGNORE_CASE)
+            val match = headRegex.find(html)
+            if (match != null) {
+                html.substring(0, match.range.last + 1) + "\n$metaMarker\n" + html.substring(match.range.last + 1)
+            } else {
+                "$metaMarker\n$html"
+            }
         } else {
-            "<head>$baseTag</head>$html"
+            "<head><meta charset=\"utf-8\">$metaMarker</head>$html"
         }
     }
 
@@ -659,16 +677,17 @@ class OfflineSiteManager(
     }
 
     companion object {
-        private const val MAX_CONCURRENT_ASSETS = 4
-        private const val MAX_STYLESHEETS = 8
-        private const val MAX_IMAGES = 28
-        private const val MAX_CSS_SUB_ASSETS = 10
-        private const val MAX_TOTAL_ASSETS = 40
-        private const val MAX_CSS_BYTES = 350 * 1024
-        private const val MAX_ASSET_BYTES = 512 * 1024
-        private const val MAX_CSS_ASSET_BYTES = 200 * 1024
+        private const val MAX_CONCURRENT_ASSETS = 5
+        private const val MAX_HTML_BYTES = 4 * 1024 * 1024
+        private const val MAX_STYLESHEETS = 10
+        private const val MAX_IMAGES = 32
+        private const val MAX_CSS_SUB_ASSETS = 12
+        private const val MAX_TOTAL_ASSETS = 55
+        private const val MAX_CSS_BYTES = 400 * 1024
+        private const val MAX_ASSET_BYTES = 750 * 1024
+        private const val MAX_CSS_ASSET_BYTES = 250 * 1024
         private const val MAX_ICON_BYTES = 96 * 1024
-        private const val MAX_BUNDLE_BYTES = 8L * 1024L * 1024L
+        private const val MAX_BUNDLE_BYTES = 14L * 1024L * 1024L
 
         private val STYLESHEET_LINK_REGEX = Regex(
             """<link\b[^>]*rel\s*=\s*["']?stylesheet["']?[^>]*>""",

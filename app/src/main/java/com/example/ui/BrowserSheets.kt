@@ -27,7 +27,10 @@ import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.DesktopWindows
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.DownloadForOffline
+import androidx.compose.material.icons.outlined.Fullscreen
+import androidx.compose.material.icons.outlined.FullscreenExit
 import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.PictureAsPdf
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Share
@@ -50,6 +53,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -58,6 +62,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -230,9 +235,12 @@ fun BrowserMenuSheet(
     activeTab: BrowserTab?,
     accountState: AccountAuthUiState,
     isBookmarked: Boolean,
+    isImmersiveMode: Boolean,
     onToggleBookmark: () -> Unit,
     onSaveSiteOffline: () -> Unit,
     onToggleDesktopMode: () -> Unit,
+    onToggleImmersive: () -> Unit,
+    onOpenPdfPicker: () -> Unit,
     onFindInPage: () -> Unit,
     onShare: () -> Unit,
     onOpenBookmarks: () -> Unit,
@@ -339,6 +347,18 @@ fun BrowserMenuSheet(
             HorizontalDivider()
             Spacer(Modifier.height(6.dp))
 
+            MenuListRow(
+                icon = if (isImmersiveMode) Icons.Outlined.FullscreenExit else Icons.Outlined.Fullscreen,
+                title = if (isImmersiveMode) "Exit Full Screen" else "Full Screen (App Mode)",
+                tag = "menu_toggle_fullscreen",
+                onClick = { onToggleImmersive(); onDismiss() }
+            )
+            MenuListRow(
+                icon = Icons.Outlined.PictureAsPdf,
+                title = "Open PDF Document",
+                tag = "menu_open_pdf",
+                onClick = { onOpenPdfPicker(); onDismiss() }
+            )
             MenuListRow(Icons.Outlined.Bookmark, "Bookmarks & Speed Dial", "menu_open_bookmarks", onOpenBookmarks)
             MenuListRow(Icons.Outlined.History, "Browsing History", "menu_open_history", onOpenHistory)
             MenuListRow(Icons.Outlined.Download, "Downloads & Offline Sites", "menu_open_downloads", onOpenDownloads)
@@ -549,10 +569,23 @@ fun BookmarksSheet(
 fun HistorySheet(
     history: List<HistoryEntity>,
     onOpenUrl: (String) -> Unit,
+    onPreDownloadUrl: (String) -> Unit,
     onDeleteItem: (Long) -> Unit,
     onClearAll: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    var searchQuery by remember { mutableStateOf("") }
+    val filteredHistory = remember(history, searchQuery) {
+        val q = searchQuery.trim()
+        if (q.isEmpty()) {
+            history
+        } else {
+            history.filter {
+                it.title.contains(q, ignoreCase = true) || it.url.contains(q, ignoreCase = true)
+            }
+        }
+    }
+
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
@@ -573,25 +606,81 @@ fun HistorySheet(
                 }
             }
             Spacer(Modifier.height(8.dp))
-            if (history.isEmpty()) {
-                Text("No history recorded.", style = MaterialTheme.typography.bodyMedium)
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text("Search history or URL...") },
+                leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { searchQuery = "" }) {
+                            Icon(Icons.Outlined.Close, contentDescription = "Clear search")
+                        }
+                    }
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("history_search_input")
+            )
+            Spacer(Modifier.height(10.dp))
+            if (filteredHistory.isEmpty()) {
+                Text(
+                    text = if (history.isEmpty()) "No history recorded." else "No matching history or URLs found.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(vertical = 12.dp)
+                )
             } else {
                 LazyColumn(modifier = Modifier.heightIn(max = 400.dp)) {
-                    items(history, key = { it.id }) { entry ->
+                    items(filteredHistory, key = { it.id }) { entry ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 54.dp)
+                                .heightIn(min = 56.dp)
                                 .clickable { onOpenUrl(entry.url); onDismiss() }
                                 .padding(vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            Icon(
+                                imageVector = Icons.Outlined.History,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(entry.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(entry.url, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    text = entry.title.ifBlank { entry.url },
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = entry.url,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            IconButton(
+                                onClick = { onPreDownloadUrl(entry.url); onDismiss() },
+                                modifier = Modifier.testTag("history_download_${entry.id}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.DownloadForOffline,
+                                    contentDescription = "Save page offline",
+                                    modifier = Modifier.size(20.dp)
+                                )
                             }
                             IconButton(onClick = { onDeleteItem(entry.id) }) {
-                                Icon(Icons.Outlined.Delete, contentDescription = "Delete history entry", modifier = Modifier.size(20.dp))
+                                Icon(
+                                    imageVector = Icons.Outlined.Delete,
+                                    contentDescription = "Delete history entry",
+                                    modifier = Modifier.size(20.dp)
+                                )
                             }
                         }
                     }
@@ -609,6 +698,7 @@ fun DownloadsSheet(
     offlineSites: List<OfflineSiteEntity>,
     onOpenDownload: (DownloadEntity) -> Unit,
     onDeleteDownload: (Long) -> Unit,
+    onOpenPdfPicker: () -> Unit,
     onOpenOfflineSite: (OfflineSiteEntity) -> Unit,
     onSyncAllOffline: () -> Unit,
     onDeleteOfflineSite: (OfflineSiteEntity) -> Unit,
@@ -628,8 +718,17 @@ fun DownloadsSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Downloads & Cache", style = MaterialTheme.typography.headlineSmall)
-                if (selectedSection == 1 && offlineSites.isNotEmpty()) {
+                Text("Downloads & Offline", style = MaterialTheme.typography.headlineSmall)
+                if (selectedSection == 0) {
+                    TextButton(
+                        onClick = { onOpenPdfPicker(); onDismiss() },
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("downloads_open_pdf_button")
+                    ) {
+                        Icon(Icons.Outlined.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Open PDF")
+                    }
+                } else if (offlineSites.isNotEmpty()) {
                     TextButton(
                         onClick = onSyncAllOffline,
                         modifier = Modifier.heightIn(min = 48.dp).testTag("sync_all_offline_button")
@@ -664,6 +763,8 @@ fun DownloadsSheet(
                 } else {
                     LazyColumn(modifier = Modifier.heightIn(max = 380.dp)) {
                         items(downloads, key = { it.id }) { dl ->
+                            val isPdf = dl.mimeType.contains("pdf", ignoreCase = true) ||
+                                dl.fileName.endsWith(".pdf", ignoreCase = true)
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -672,11 +773,18 @@ fun DownloadsSheet(
                                     .padding(vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                Icon(
+                                    imageVector = if (isPdf) Icons.Outlined.PictureAsPdf else Icons.Outlined.Download,
+                                    contentDescription = null,
+                                    tint = if (isPdf) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Spacer(Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(dl.fileName, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     val sizeKb = dl.downloadedBytes / 1024L
                                     Text(
-                                        text = "${dl.status} • ${sizeKb} KB",
+                                        text = "${dl.status} • ${sizeKb} KB" + if (isPdf) " • Tap to view PDF" else "",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -690,7 +798,11 @@ fun DownloadsSheet(
                 }
             } else {
                 if (offlineSites.isEmpty()) {
-                    Text("No cached sites yet. Tap the download icon in the address bar or visit a site 2+ times for automatic fast caching & sync.", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        "No saved pages yet. Tap the download icon in the address bar or use Settings to save pages for instant app-like offline opening. Sync runs only when you tap Sync.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 } else {
                     val fmt = remember { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT) }
                     LazyColumn(modifier = Modifier.heightIn(max = 380.dp)) {

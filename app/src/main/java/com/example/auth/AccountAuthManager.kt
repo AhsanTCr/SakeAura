@@ -56,13 +56,15 @@ class AccountAuthManager(context: Context) {
 
     private val appContext = context.applicationContext
     private val auth: FirebaseAuth? = runCatching { Firebase.auth }.getOrNull()
-    private val credentialManager: CredentialManager = CredentialManager.create(appContext)
+    private val credentialManager: CredentialManager? by lazy {
+        runCatching { CredentialManager.create(appContext) }.getOrNull()
+    }
 
-    private val _state = MutableStateFlow(AccountAuthUiState(user = auth?.currentUser?.toAccountUser()))
+    private val _state = MutableStateFlow(AccountAuthUiState(user = runCatching { auth?.currentUser?.toAccountUser() }.getOrNull()))
     val state: StateFlow<AccountAuthUiState> = _state.asStateFlow()
 
     private val authListener = FirebaseAuth.AuthStateListener { firebaseAuth ->
-        val current = firebaseAuth.currentUser?.toAccountUser()
+        val current = runCatching { firebaseAuth.currentUser?.toAccountUser() }.getOrNull()
         _state.value = _state.value.copy(
             user = current,
             statusMessage = if (current == null) null else _state.value.statusMessage
@@ -70,11 +72,11 @@ class AccountAuthManager(context: Context) {
     }
 
     init {
-        auth?.addAuthStateListener(authListener)
+        runCatching { auth?.addAuthStateListener(authListener) }
     }
 
     fun release() {
-        auth?.removeAuthStateListener(authListener)
+        runCatching { auth?.removeAuthStateListener(authListener) }
     }
 
     fun updateSyncStatus(
@@ -108,6 +110,7 @@ class AccountAuthManager(context: Context) {
         val clientId = runCatching { hostContext.getString(R.string.default_web_client_id) }.getOrNull()
             ?.takeIf { it.isNotBlank() } ?: return
 
+        val cm = credentialManager ?: return
         val googleIdOption = GetGoogleIdOption.Builder()
             .setFilterByAuthorizedAccounts(true)
             .setServerClientId(clientId)
@@ -119,7 +122,7 @@ class AccountAuthManager(context: Context) {
 
         scope.launch {
             try {
-                val credential = credentialManager.getCredential(activity, request).credential
+                val credential = cm.getCredential(activity, request).credential
                 if (credential is CustomCredential && credential.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                     val token = GoogleIdTokenCredential.createFrom(credential.data).idToken
                     val firebaseAuth = auth ?: return@launch
@@ -149,6 +152,10 @@ class AccountAuthManager(context: Context) {
             onError("Google Sign-In is unavailable in this build configuration.")
             return
         }
+        val cm = credentialManager ?: run {
+            onError("Google Sign-In is not supported on this Android version.")
+            return
+        }
         val activity = hostContext.findActivity() ?: run {
             onError("Unable to open Google Sign-In without an active screen.")
             return
@@ -168,7 +175,7 @@ class AccountAuthManager(context: Context) {
 
         scope.launch {
             try {
-                val credential = credentialManager.getCredential(activity, request).credential
+                val credential = cm.getCredential(activity, request).credential
                 if (credential is CustomCredential && credential.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                     val token = GoogleIdTokenCredential.createFrom(credential.data).idToken
                     val result = firebaseAuth
@@ -209,11 +216,11 @@ class AccountAuthManager(context: Context) {
             withContext(NonCancellable) {
                 try {
                     beforeSignOut()
-                    credentialManager.clearCredentialState(ClearCredentialStateRequest())
+                    credentialManager?.clearCredentialState(ClearCredentialStateRequest())
                 } catch (e: Exception) {
                     Log.w("Auth", "Failed clearing credential state: ${e.message}")
                 } finally {
-                    auth?.signOut()
+                    runCatching { auth?.signOut() }
                     _state.value = AccountAuthUiState(user = null)
                     onComplete()
                 }
