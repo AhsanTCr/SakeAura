@@ -56,6 +56,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -63,6 +64,8 @@ import com.example.browser.ReaderBlockKind
 import com.example.browser.ReaderModeState
 import com.example.data.AppThemeMode
 import com.example.data.ReaderTheme
+import com.example.ui.theme.DmSansFontFamily
+import com.example.ui.theme.PlusJakartaFontFamily
 import kotlin.math.roundToInt
 
 @Composable
@@ -91,28 +94,32 @@ fun ReaderModeScreen(
     val secondaryTextColor: Color
     val accentColor: Color
     val surfaceColor: Color
+    val borderColor: Color
 
     when (readerTheme) {
         ReaderTheme.SEPIA -> {
-            backgroundColor = Color(0xFFF6EFE2)
-            primaryTextColor = Color(0xFF33291E)
-            secondaryTextColor = Color(0xFF6B5B4A)
-            accentColor = Color(0xFF8C5A2B)
-            surfaceColor = Color(0xFFEDE2CE)
+            backgroundColor = Color(0xFFF8F4EC)
+            primaryTextColor = Color(0xFF1F1A14)
+            secondaryTextColor = Color(0xFF5F5344)
+            accentColor = Color(0xFF1D4ED8)
+            surfaceColor = Color(0xFFF1EADF)
+            borderColor = Color(0xFFE0D6C6)
         }
         ReaderTheme.DARK -> {
-            backgroundColor = Color(0xFF121417)
-            primaryTextColor = Color(0xFFE7EAEE)
-            secondaryTextColor = Color(0xFF9AA3AE)
-            accentColor = Color(0xFF8BB8FF)
-            surfaceColor = Color(0xFF1C2026)
+            backgroundColor = Color(0xFF0B101B)
+            primaryTextColor = Color(0xFFF1F5F9)
+            secondaryTextColor = Color(0xFF94A3B8)
+            accentColor = Color(0xFF60A5FA)
+            surfaceColor = Color(0xFF111827)
+            borderColor = Color(0xFF263244)
         }
         ReaderTheme.AUTO -> {
-            backgroundColor = if (useDarkApp) Color(0xFF121417) else MaterialTheme.colorScheme.background
+            backgroundColor = if (useDarkApp) Color(0xFF0B101B) else MaterialTheme.colorScheme.background
             primaryTextColor = MaterialTheme.colorScheme.onBackground
             secondaryTextColor = MaterialTheme.colorScheme.onSurfaceVariant
             accentColor = MaterialTheme.colorScheme.primary
-            surfaceColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+            surfaceColor = MaterialTheme.colorScheme.surface
+            borderColor = MaterialTheme.colorScheme.outline
         }
     }
 
@@ -129,144 +136,159 @@ fun ReaderModeScreen(
         containerColor = backgroundColor,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
-            Surface(color = backgroundColor, tonalElevation = 0.dp) {
-                Column(modifier = Modifier.statusBarsPadding()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 56.dp)
-                            .padding(horizontal = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        IconButton(
-                            onClick = onClose,
-                            modifier = Modifier.testTag("reader_close_button")
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(backgroundColor)
+                    .statusBarsPadding()
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = surfaceColor,
+                    border = BorderStroke(1.dp, borderColor),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 52.dp)
+                                .padding(horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
-                                contentDescription = "Close Reader Mode",
-                                tint = primaryTextColor
-                            )
-                        }
-                        Column(modifier = Modifier.weight(1f).padding(horizontal = 4.dp)) {
-                            Text(
-                                text = when (state) {
-                                    is ReaderModeState.Ready -> state.article.siteHost
-                                    is ReaderModeState.Loading -> "Preparing Reader…"
-                                    is ReaderModeState.Error -> "Reader Mode"
-                                    ReaderModeState.Idle -> "Reader Mode"
-                                },
-                                style = MaterialTheme.typography.titleSmall,
-                                color = primaryTextColor,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            if (state is ReaderModeState.Ready) {
-                                val cachedLabel = if (state.article.isFromOfflineCache) " • Offline" else ""
+                            IconButton(
+                                onClick = onClose,
+                                modifier = Modifier.testTag("reader_close_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
+                                    contentDescription = "Close Reader Mode",
+                                    tint = primaryTextColor
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f).padding(horizontal = 4.dp)) {
                                 Text(
-                                    text = "${state.article.readTimeMinutes} min read$cachedLabel",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = secondaryTextColor,
-                                    maxLines = 1
+                                    text = when (state) {
+                                        is ReaderModeState.Ready -> state.article.siteHost
+                                        is ReaderModeState.Loading -> "Preparing Reader…"
+                                        is ReaderModeState.Error -> "Reader Mode"
+                                        ReaderModeState.Idle -> "Reader Mode"
+                                    },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = primaryTextColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (state is ReaderModeState.Ready) {
+                                    val cachedLabel = if (state.article.isFromOfflineCache) " • Offline" else ""
+                                    Text(
+                                        text = "${state.article.readTimeMinutes} min read$cachedLabel",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = secondaryTextColor,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = { showStyleControls = !showStyleControls },
+                                modifier = Modifier.testTag("reader_text_settings_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.FormatSize,
+                                    contentDescription = "Adjust text size and theme",
+                                    tint = if (showStyleControls) accentColor else primaryTextColor
                                 )
                             }
                         }
-                        IconButton(
-                            onClick = { showStyleControls = !showStyleControls },
-                            modifier = Modifier.testTag("reader_text_settings_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.FormatSize,
-                                contentDescription = "Adjust text size and theme",
-                                tint = if (showStyleControls) accentColor else primaryTextColor
+
+                        if (state is ReaderModeState.Ready) {
+                            LinearProgressIndicator(
+                                progress = { scrollProgress },
+                                color = accentColor,
+                                trackColor = secondaryTextColor.copy(alpha = 0.14f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(2.dp)
                             )
                         }
                     }
+                }
 
-                    if (state is ReaderModeState.Ready) {
-                        LinearProgressIndicator(
-                            progress = { scrollProgress },
-                            color = accentColor,
-                            trackColor = secondaryTextColor.copy(alpha = 0.16f),
+                AnimatedVisibility(visible = showStyleControls) {
+                    Surface(
+                        color = surfaceColor,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, borderColor),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(2.dp)
-                        )
-                    } else {
-                        HorizontalDivider(color = secondaryTextColor.copy(alpha = 0.18f))
-                    }
-
-                    AnimatedVisibility(visible = showStyleControls) {
-                        Surface(
-                            color = surfaceColor,
-                            modifier = Modifier.fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
+                                Text(
+                                    text = "Text Size",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = primaryTextColor
+                                )
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    Text(
-                                        text = "Text Size",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = primaryTextColor
-                                    )
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    IconButton(
+                                        onClick = { onChangeFontScale((fontScale - 0.1f).coerceIn(0.85f, 1.6f)) },
+                                        enabled = fontScale > 0.86f,
+                                        modifier = Modifier.testTag("reader_font_decrease")
                                     ) {
-                                        IconButton(
-                                            onClick = { onChangeFontScale((fontScale - 0.1f).coerceIn(0.85f, 1.6f)) },
-                                            enabled = fontScale > 0.86f,
-                                            modifier = Modifier.testTag("reader_font_decrease")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Outlined.Remove,
-                                                contentDescription = "Decrease text size",
-                                                tint = primaryTextColor
-                                            )
-                                        }
-                                        Text(
-                                            text = "${(fontScale * 100f).roundToInt()}%",
-                                            style = MaterialTheme.typography.labelLarge,
-                                            color = primaryTextColor,
-                                            modifier = Modifier.widthIn(min = 48.dp)
+                                        Icon(
+                                            imageVector = Icons.Outlined.Remove,
+                                            contentDescription = "Decrease text size",
+                                            tint = primaryTextColor
                                         )
-                                        IconButton(
-                                            onClick = { onChangeFontScale((fontScale + 0.1f).coerceIn(0.85f, 1.6f)) },
-                                            enabled = fontScale < 1.59f,
-                                            modifier = Modifier.testTag("reader_font_increase")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Outlined.Add,
-                                                contentDescription = "Increase text size",
-                                                tint = primaryTextColor
-                                            )
-                                        }
+                                    }
+                                    Text(
+                                        text = "${(fontScale * 100f).roundToInt()}%",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = primaryTextColor,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier.widthIn(min = 48.dp)
+                                    )
+                                    IconButton(
+                                        onClick = { onChangeFontScale((fontScale + 0.1f).coerceIn(0.85f, 1.6f)) },
+                                        enabled = fontScale < 1.59f,
+                                        modifier = Modifier.testTag("reader_font_increase")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Add,
+                                            contentDescription = "Increase text size",
+                                            tint = primaryTextColor
+                                        )
                                     }
                                 }
+                            }
 
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    ReaderTheme.entries.forEach { themeOption ->
-                                        FilterChip(
-                                            selected = readerTheme == themeOption,
-                                            onClick = { onSelectReaderTheme(themeOption) },
-                                            label = { Text(themeOption.displayName, maxLines = 1) },
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .heightIn(min = 48.dp)
-                                                .testTag("reader_theme_${themeOption.name}")
-                                        )
-                                    }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                ReaderTheme.entries.forEach { themeOption ->
+                                    FilterChip(
+                                        selected = readerTheme == themeOption,
+                                        onClick = { onSelectReaderTheme(themeOption) },
+                                        label = { Text(themeOption.displayName, maxLines = 1) },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .testTag("reader_theme_${themeOption.name}")
+                                    )
                                 }
                             }
                         }
@@ -292,7 +314,7 @@ fun ReaderModeScreen(
                     ) {
                         CircularProgressIndicator(color = accentColor)
                         Text(
-                            text = "Cleaning up article…",
+                            text = "Preparing editorial view…",
                             style = MaterialTheme.typography.bodyMedium,
                             color = secondaryTextColor
                         )
@@ -300,22 +322,31 @@ fun ReaderModeScreen(
                 }
 
                 is ReaderModeState.Error -> {
-                    Column(
-                        modifier = Modifier.align(Alignment.Center).padding(28.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = surfaceColor,
+                        border = BorderStroke(1.dp, borderColor),
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .padding(24.dp)
+                            .widthIn(max = 360.dp)
                     ) {
-                        Text(
-                            text = "Reader Mode unavailable",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = primaryTextColor
-                        )
-                        Text(
-                            text = state.message,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = secondaryTextColor
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Column(
+                            modifier = Modifier.padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(
+                                text = "Reader Mode unavailable",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = primaryTextColor
+                            )
+                            Text(
+                                text = state.message,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = secondaryTextColor,
+                                textAlign = TextAlign.Center
+                            )
                             Button(
                                 onClick = onRetry,
                                 modifier = Modifier.heightIn(min = 48.dp).testTag("reader_retry_button")
@@ -330,7 +361,7 @@ fun ReaderModeScreen(
 
                 is ReaderModeState.Ready -> {
                     val bodyFontSp = (17f * fontScale).sp
-                    val bodyLineHeightSp = (17f * fontScale * 1.58f).sp
+                    val bodyLineHeightSp = (17f * fontScale * 1.62f).sp
                     val headingFontSp = (21f * fontScale).sp
                     val headingLineHeightSp = (21f * fontScale * 1.32f).sp
                     val titleFontSp = (26f * fontScale).sp
@@ -338,8 +369,8 @@ fun ReaderModeScreen(
 
                     LazyColumn(
                         state = listState,
-                        contentPadding = PaddingValues(horizontal = 22.dp, vertical = 22.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        contentPadding = PaddingValues(horizontal = 24.dp, vertical = 22.dp),
+                        verticalArrangement = Arrangement.spacedBy(15.dp),
                         modifier = Modifier
                             .fillMaxHeight()
                             .widthIn(max = 680.dp)
@@ -347,9 +378,10 @@ fun ReaderModeScreen(
                             .testTag("reader_content_list")
                     ) {
                         item(key = "reader_header") {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Text(
                                     text = state.article.title,
+                                    fontFamily = PlusJakartaFontFamily,
                                     fontSize = titleFontSp,
                                     lineHeight = titleLineHeightSp,
                                     fontWeight = FontWeight.Bold,
@@ -357,11 +389,11 @@ fun ReaderModeScreen(
                                 )
                                 Text(
                                     text = "${state.article.siteHost} • ${state.article.readTimeMinutes} min read",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = secondaryTextColor
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = accentColor
                                 )
                                 Spacer(Modifier.height(4.dp))
-                                HorizontalDivider(color = secondaryTextColor.copy(alpha = 0.22f))
+                                HorizontalDivider(color = borderColor)
                             }
                         }
 
@@ -370,27 +402,29 @@ fun ReaderModeScreen(
                                 ReaderBlockKind.HEADING -> {
                                     Text(
                                         text = block.text,
+                                        fontFamily = PlusJakartaFontFamily,
                                         fontSize = headingFontSp,
                                         lineHeight = headingLineHeightSp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = primaryTextColor,
-                                        modifier = Modifier.padding(top = 8.dp)
+                                        modifier = Modifier.padding(top = 10.dp)
                                     )
                                 }
                                 ReaderBlockKind.QUOTE -> {
                                     Surface(
                                         color = surfaceColor,
                                         shape = RoundedCornerShape(12.dp),
-                                        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.28f)),
+                                        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f)),
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
                                         Text(
                                             text = block.text,
+                                            fontFamily = DmSansFontFamily,
                                             fontSize = bodyFontSp,
                                             lineHeight = bodyLineHeightSp,
                                             fontStyle = FontStyle.Italic,
                                             color = secondaryTextColor,
-                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)
                                         )
                                     }
                                 }
@@ -398,6 +432,7 @@ fun ReaderModeScreen(
                                     Row(modifier = Modifier.fillMaxWidth()) {
                                         Text(
                                             text = "•",
+                                            fontFamily = DmSansFontFamily,
                                             fontSize = bodyFontSp,
                                             lineHeight = bodyLineHeightSp,
                                             fontWeight = FontWeight.Bold,
@@ -406,6 +441,7 @@ fun ReaderModeScreen(
                                         )
                                         Text(
                                             text = block.text,
+                                            fontFamily = DmSansFontFamily,
                                             fontSize = bodyFontSp,
                                             lineHeight = bodyLineHeightSp,
                                             color = primaryTextColor,
@@ -416,6 +452,7 @@ fun ReaderModeScreen(
                                 ReaderBlockKind.PARAGRAPH -> {
                                     Text(
                                         text = block.text,
+                                        fontFamily = DmSansFontFamily,
                                         fontSize = bodyFontSp,
                                         lineHeight = bodyLineHeightSp,
                                         color = primaryTextColor
@@ -426,11 +463,11 @@ fun ReaderModeScreen(
 
                         item(key = "reader_footer") {
                             Spacer(Modifier.height(24.dp))
-                            HorizontalDivider(color = secondaryTextColor.copy(alpha = 0.2f))
+                            HorizontalDivider(color = borderColor)
                             Spacer(Modifier.height(10.dp))
                             Text(
                                 text = "End of article",
-                                style = MaterialTheme.typography.labelMedium,
+                                style = MaterialTheme.typography.labelSmall,
                                 color = secondaryTextColor
                             )
                         }

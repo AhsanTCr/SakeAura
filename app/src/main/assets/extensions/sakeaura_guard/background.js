@@ -84,8 +84,18 @@ function scrubSafeWords(text) {
   return out;
 }
 
+let customAllowlist = [];
+let customBlocklist = [];
+
+function matchesDomainList(host, list) {
+  const clean = (host || "").toLowerCase().trim().replace(/\.$/, "").replace(/^www\./, "");
+  if (!clean || !Array.isArray(list) || list.length === 0) return false;
+  return list.some((d) => clean === d || clean.endsWith("." + d));
+}
+
 function isAllowlistedHost(host) {
-  return INFRA_ALLOWLIST.some((d) => host === d || host.endsWith("." + d));
+  return INFRA_ALLOWLIST.some((d) => host === d || host.endsWith("." + d)) ||
+    matchesDomainList(host, customAllowlist);
 }
 
 function hostLooksLikeProxy(host) {
@@ -119,6 +129,16 @@ function isBlockedRequest(rawUrl) {
     if (DOH_ENDPOINTS.some((d) => host === d || host.endsWith("." + d)) || decoded.includes("/dns-query")) {
       return { blocked: true, reason: "DOH_BYPASS", category: "PROXY_REQUEST_BLOCKED" };
     }
+    const scrubbedUrl = scrubSafeWords(decoded);
+    if (STRICT_ADULT_URL_REGEX.test(scrubbedUrl)) {
+      return { blocked: true, reason: "ADULT_OR_NUDIFY_URL", category: "ADULT_REQUEST_BLOCKED" };
+    }
+    if (host && matchesDomainList(host, customBlocklist)) {
+      return { blocked: true, reason: "CUSTOM_BLOCKLIST", category: "CUSTOM_RULE_BLOCKED" };
+    }
+    if (host && matchesDomainList(host, customAllowlist)) {
+      return { blocked: false, reason: null, category: null };
+    }
     if (PROXY_PATH_SIGNATURES.some((sig) => decoded.includes(sig)) ||
         decoded.includes("hvtrs8:") || decoded.includes("hvtrs8/")) {
       return { blocked: true, reason: "PROXY_PATH", category: "PROXY_REQUEST_BLOCKED" };
@@ -135,11 +155,6 @@ function isBlockedRequest(rawUrl) {
       if (val && (val.startsWith("aHR0c") || val.startsWith("hvtrs8"))) {
         return { blocked: true, reason: "PROXY_ENCODED_TARGET", category: "PROXY_REQUEST_BLOCKED" };
       }
-    }
-
-    const scrubbedUrl = scrubSafeWords(decoded);
-    if (STRICT_ADULT_URL_REGEX.test(scrubbedUrl)) {
-      return { blocked: true, reason: "ADULT_OR_NUDIFY_URL", category: "ADULT_REQUEST_BLOCKED" };
     }
 
     if (host && !isTrustedSearchHost(host) && !isAllowlistedHost(host)) {
@@ -235,9 +250,10 @@ function zoomForUrl(rawUrl) {
   return typeof val === "number" ? val : 100;
 }
 
-function findBestContentPort(targetUrl, matchOriginOnly) {
+function findBestContentPort(targetUrl, matchOriginOnly, allowWwwEquivalence) {
   const exactKey = normalizeCaptureKey(targetUrl);
   const targetOrigin = originOf(targetUrl);
+  const targetHost = normalizeZoomHost(targetUrl);
   for (let i = contentPorts.length - 1; i >= 0; i--) {
     const entry = contentPorts[i];
     if (normalizeCaptureKey(entry.url) === exactKey) {
@@ -252,6 +268,14 @@ function findBestContentPort(targetUrl, matchOriginOnly) {
       }
     }
   }
+  if (allowWwwEquivalence && targetHost) {
+    for (let i = contentPorts.length - 1; i >= 0; i--) {
+      const entry = contentPorts[i];
+      if (normalizeZoomHost(entry.url) === targetHost) {
+        return entry.port;
+      }
+    }
+  }
   return null;
 }
 
@@ -261,7 +285,7 @@ try {
     const senderUrl = (port.sender && port.sender.url) || "";
     const entry = { port: port, url: senderUrl, origin: originOf(senderUrl) };
     contentPorts.push(entry);
-    if (contentPorts.length > 12) contentPorts.shift();
+    if (contentPorts.length > 16) contentPorts.shift();
     if (darkWebPagesEnabled) {
       try {
         port.postMessage({ type: "SET_DARK_WEB_MODE", enabled: true });
@@ -275,7 +299,24 @@ try {
     }
     port.onMessage.addListener((msg) => {
       if (!msg || !msg.type) return;
-      if (msg.type === "CAPTURE_DOM_RESULT" || msg.type === "FETCH_HTML_RESULT") {
+      if (msg.type === "PAGE_URL_UPDATED" && typeof msg.url === "string" && msg.url) {
+        entry.url = msg.url;
+        entry.origin = originOf(msg.url);
+        return;
+      }
+      if (msg.type === "SIGNED_IN_SITE_DETECTED") {
+        notifyNative({
+          type: "SIGNED_IN_SITE_DETECTED",
+          url: (typeof msg.url === "string" && msg.url) ? msg.url : entry.url,
+          reason: typeof msg.title === "string" ? msg.title.slice(0, 140) : ""
+        });
+        return;
+      }
+      if (
+        msg.type === "CAPTURE_DOM_RESULT" ||
+        msg.type === "FETCH_HTML_RESULT" ||
+        msg.type === "FETCH_BYTES_RESULT"
+      ) {
         notifyNative(msg);
       }
     });
@@ -322,6 +363,12 @@ try {
         siteZooms = msg.siteZooms;
         broadcastSiteZooms();
       }
+      if (Array.isArray(msg.customAllowlist)) {
+        customAllowlist = msg.customAllowlist.map((d) => String(d || "").toLowerCase().trim()).filter(Boolean);
+      }
+      if (Array.isArray(msg.customBlocklist)) {
+        customBlocklist = msg.customBlocklist.map((d) => String(d || "").toLowerCase().trim()).filter(Boolean);
+      }
     } else if (msg.type === "APPLY_ACTIVE_ZOOM" && typeof msg.zoomPercent === "number") {
       if (contentPorts.length > 0) {
         try {
@@ -332,7 +379,7 @@ try {
         } catch (e) {}
       }
     } else if (msg.type === "CAPTURE_PAGE_DOM" && msg.requestId && msg.url) {
-      const port = findBestContentPort(msg.url, false);
+      const port = findBestContentPort(msg.url, true, true);
       if (!port) {
         notifyNative({ type: "CAPTURE_DOM_RESULT", requestId: msg.requestId, ok: false, url: msg.url, title: "", html: "" });
         return;
@@ -343,7 +390,7 @@ try {
         notifyNative({ type: "CAPTURE_DOM_RESULT", requestId: msg.requestId, ok: false, url: msg.url, title: "", html: "" });
       }
     } else if (msg.type === "FETCH_SAME_ORIGIN_HTML" && msg.requestId && msg.url) {
-      const port = findBestContentPort(msg.url, true);
+      const port = findBestContentPort(msg.url, true, false);
       if (!port) {
         notifyNative({ type: "FETCH_HTML_RESULT", requestId: msg.requestId, ok: false, status: 0, finalUrl: msg.url, contentType: "", html: "" });
         return;
@@ -352,6 +399,17 @@ try {
         port.postMessage({ type: "FETCH_HTML", requestId: msg.requestId, url: msg.url });
       } catch (e) {
         notifyNative({ type: "FETCH_HTML_RESULT", requestId: msg.requestId, ok: false, status: 0, finalUrl: msg.url, contentType: "", html: "" });
+      }
+    } else if (msg.type === "FETCH_SAME_ORIGIN_BYTES" && msg.requestId && msg.url) {
+      const port = findBestContentPort(msg.url, true, false);
+      if (!port) {
+        notifyNative({ type: "FETCH_BYTES_RESULT", requestId: msg.requestId, ok: false, status: 0, finalUrl: msg.url, contentType: "", base64: "" });
+        return;
+      }
+      try {
+        port.postMessage({ type: "FETCH_BYTES", requestId: msg.requestId, url: msg.url });
+      } catch (e) {
+        notifyNative({ type: "FETCH_BYTES_RESULT", requestId: msg.requestId, ok: false, status: 0, finalUrl: msg.url, contentType: "", base64: "" });
       }
     }
   });

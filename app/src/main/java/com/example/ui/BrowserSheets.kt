@@ -1,8 +1,11 @@
 package com.example.ui
 
+import android.net.Uri
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,11 +18,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.List
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.automirrored.outlined.Undo
+import androidx.compose.material.icons.filled.OfflinePin
 import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.AddToHomeScreen
 import androidx.compose.material.icons.outlined.Bookmark
@@ -32,10 +38,10 @@ import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.DownloadForOffline
 import androidx.compose.material.icons.outlined.Fullscreen
 import androidx.compose.material.icons.outlined.FullscreenExit
-import android.net.Uri
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.MenuBook
+import androidx.compose.material.icons.outlined.OfflinePin
 import androidx.compose.material.icons.outlined.PictureAsPdf
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
@@ -79,6 +85,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -94,12 +102,16 @@ import com.example.browser.PendingContextElement
 import com.example.data.AppThemeMode
 import com.example.data.BookmarkEntity
 import com.example.data.BrowserPreferences
+import com.example.data.BrowserRepository
 import com.example.data.DownloadEntity
 import com.example.data.HistoryEntity
 import com.example.data.HistoryGroupingHelper
 import com.example.data.OfflineSiteEntity
+import com.example.data.OfflineSiteManager
 import com.example.data.SavedOfflinePage
+import com.example.data.SignedInSiteRecord
 import com.example.data.SpeedProfile
+import com.example.data.StorageUsageBreakdown
 import com.example.data.TabsFilter
 import com.example.shield.SearchEngine
 import com.example.shield.SheildlenzPolicyBridge
@@ -189,7 +201,10 @@ fun TabsBottomSheet(
         )
     }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.background
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -229,7 +244,7 @@ fun TabsBottomSheet(
                 }
             }
 
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(10.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -255,7 +270,7 @@ fun TabsBottomSheet(
                 )
             }
 
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(8.dp))
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
@@ -269,14 +284,16 @@ fun TabsBottomSheet(
                     }
                 },
                 singleLine = true,
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(12.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("tabs_search_input")
             )
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -330,20 +347,27 @@ fun TabsBottomSheet(
                     Spacer(Modifier.width(8.dp))
                     Text("Reopen closed tab ($recentlyClosedCount)")
                 }
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(10.dp))
             }
 
             if (visibleTabs.isEmpty()) {
-                Text(
-                    text = when {
-                        searchQuery.isNotBlank() -> "No open tabs match \"$searchQuery\"."
-                        selectedFilter == TabsFilter.INCOGNITO -> "No Incognito tabs open."
-                        else -> "No normal tabs open."
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(vertical = 18.dp)
-                )
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
+                ) {
+                    Text(
+                        text = when {
+                            searchQuery.isNotBlank() -> "No open tabs match \"$searchQuery\"."
+                            selectedFilter == TabsFilter.INCOGNITO -> "No Incognito tabs open."
+                            else -> "No normal tabs open."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(18.dp)
+                    )
+                }
             } else {
                 LazyColumn(
                     modifier = Modifier
@@ -353,17 +377,26 @@ fun TabsBottomSheet(
                 ) {
                     items(visibleTabs, key = { it.id }) { tab ->
                         val isSelected = tab.id == activeTabId
+                        val accentBarColor = when {
+                            tab.isIncognito -> MaterialTheme.colorScheme.tertiary
+                            isSelected -> MaterialTheme.colorScheme.primary
+                            else -> MaterialTheme.colorScheme.outline
+                        }
                         Card(
                             onClick = { onSelectTab(tab.id) },
-                            shape = RoundedCornerShape(18.dp),
+                            shape = RoundedCornerShape(14.dp),
                             colors = CardDefaults.cardColors(
                                 containerColor = if (isSelected) {
-                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
                                 } else {
-                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                                    MaterialTheme.colorScheme.surface
                                 }
                             ),
-                            border = if (isSelected) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
+                            border = BorderStroke(
+                                width = if (isSelected) 1.5.dp else 1.dp,
+                                color = if (isSelected) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.outline
+                            ),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("tab_card_${tab.id}")
@@ -371,15 +404,34 @@ fun TabsBottomSheet(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(
-                                    imageVector = if (tab.isIncognito) Icons.Rounded.PrivacyTip else Icons.Outlined.Shield,
-                                    contentDescription = null,
-                                    tint = if (tab.isIncognito) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.secondary,
-                                    modifier = Modifier.size(20.dp)
+                                Box(
+                                    modifier = Modifier
+                                        .width(4.dp)
+                                        .height(34.dp)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(accentBarColor)
                                 )
+                                Spacer(Modifier.width(10.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(
+                                            if (tab.isIncognito) MaterialTheme.colorScheme.tertiaryContainer
+                                            else MaterialTheme.colorScheme.secondaryContainer
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = if (tab.isIncognito) Icons.Rounded.PrivacyTip else Icons.Outlined.Shield,
+                                        contentDescription = null,
+                                        tint = if (tab.isIncognito) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
                                 Spacer(Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     val hideDetails = tab.isIncognito && maskIncognitoDetails
@@ -449,33 +501,50 @@ fun BrowserMenuSheet(
     onOpenSettings: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.background
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 8.dp)
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Surface(
                 onClick = onOpenSettings,
                 shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 56.dp)
+                    .heightIn(min = 60.dp)
                     .testTag("menu_account_card")
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.Outlined.AccountCircle,
-                        contentDescription = null,
-                        tint = if (accountState.user != null) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(28.dp)
-                    )
-                    Spacer(Modifier.width(10.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(
+                                if (accountState.user != null) MaterialTheme.colorScheme.secondaryContainer
+                                else MaterialTheme.colorScheme.primaryContainer
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.AccountCircle,
+                            contentDescription = null,
+                            tint = if (accountState.user != null) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = accountState.user?.displayName ?: "Sign in to SakeAura",
@@ -486,22 +555,26 @@ fun BrowserMenuSheet(
                         Text(
                             text = accountState.user?.email?.takeIf { it.isNotBlank() }
                                 ?: "Sync bookmarks & offline sites with Google",
-                            style = MaterialTheme.typography.labelSmall,
+                            style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    Text(
-                        text = if (accountState.user != null) "Sync" else "Sign in",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer
+                    ) {
+                        Text(
+                            text = if (accountState.user != null) "Sync" else "Sign in",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
                 }
             }
 
-            Spacer(Modifier.height(12.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -543,62 +616,86 @@ fun BrowserMenuSheet(
                 )
             }
 
-            Spacer(Modifier.height(14.dp))
-            HorizontalDivider()
-            Spacer(Modifier.height(6.dp))
-
-            MenuListRow(
-                icon = if (isImmersiveMode) Icons.Outlined.FullscreenExit else Icons.Outlined.Fullscreen,
-                title = if (isImmersiveMode) "Exit Full Screen" else "Full Screen (App Mode)",
-                tag = "menu_toggle_fullscreen",
-                onClick = { onToggleImmersive(); onDismiss() }
-            )
-            if (activeTab != null && !activeTab.isSpeedDial) {
-                MenuListRow(
-                    icon = Icons.Outlined.MenuBook,
-                    title = "Reader Mode",
-                    tag = "menu_reader_mode_action",
-                    onClick = { onOpenReaderMode(); onDismiss() }
-                )
-            }
-            if (activeTab != null && activeTab.isFastCacheActive) {
-                MenuListRow(
-                    icon = Icons.AutoMirrored.Outlined.List,
-                    title = "Saved Offline Pages",
-                    tag = "menu_saved_offline_pages_action",
-                    onClick = { onOpenOfflinePages(); onDismiss() }
-                )
-            }
-            if (activeTab != null && !activeTab.isSpeedDial && activeTab.url.startsWith("http", ignoreCase = true)) {
-                MenuListRow(
-                    icon = Icons.Outlined.AddToHomeScreen,
-                    title = "Add to Home Screen",
-                    tag = "menu_pin_home_screen",
-                    onClick = {
-                        onPinToHomeScreen(activeTab.title, activeTab.url)
-                        onDismiss()
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                    MenuListRow(
+                        icon = if (isImmersiveMode) Icons.Outlined.FullscreenExit else Icons.Outlined.Fullscreen,
+                        title = if (isImmersiveMode) "Exit Full Screen" else "Full Screen (App Mode)",
+                        tag = "menu_toggle_fullscreen",
+                        onClick = { onToggleImmersive(); onDismiss() }
+                    )
+                    if (activeTab != null && !activeTab.isSpeedDial) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f), modifier = Modifier.padding(horizontal = 14.dp))
+                        MenuListRow(
+                            icon = Icons.Outlined.MenuBook,
+                            title = "Reader Mode",
+                            tag = "menu_reader_mode_action",
+                            onClick = { onOpenReaderMode(); onDismiss() }
+                        )
                     }
-                )
+                    if (activeTab != null && activeTab.isFastCacheActive) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f), modifier = Modifier.padding(horizontal = 14.dp))
+                        MenuListRow(
+                            icon = Icons.AutoMirrored.Outlined.List,
+                            title = "Saved Offline Pages",
+                            tag = "menu_saved_offline_pages_action",
+                            onClick = { onOpenOfflinePages(); onDismiss() }
+                        )
+                    }
+                    if (activeTab != null && !activeTab.isSpeedDial && activeTab.url.startsWith("http", ignoreCase = true)) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f), modifier = Modifier.padding(horizontal = 14.dp))
+                        MenuListRow(
+                            icon = Icons.Outlined.AddToHomeScreen,
+                            title = "Add to Home Screen",
+                            tag = "menu_pin_home_screen",
+                            onClick = {
+                                onPinToHomeScreen(activeTab.title, activeTab.url)
+                                onDismiss()
+                            }
+                        )
+                    }
+                    if (activeTab != null && !activeTab.isSpeedDial && activeTab.url.isNotBlank()) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f), modifier = Modifier.padding(horizontal = 14.dp))
+                        MenuListRow(
+                            icon = Icons.Outlined.PictureAsPdf,
+                            title = "Save Page as PDF",
+                            tag = "menu_save_pdf_action",
+                            onClick = { onSaveAsPdf(); onDismiss() }
+                        )
+                    }
+                }
             }
-            if (activeTab != null && !activeTab.isSpeedDial && activeTab.url.isNotBlank()) {
-                MenuListRow(
-                    icon = Icons.Outlined.PictureAsPdf,
-                    title = "Save Page as PDF",
-                    tag = "menu_save_pdf_action",
-                    onClick = { onSaveAsPdf(); onDismiss() }
-                )
+
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                    MenuListRow(
+                        icon = Icons.Outlined.PictureAsPdf,
+                        title = "Open PDF Document",
+                        tag = "menu_open_pdf",
+                        onClick = { onOpenPdfPicker(); onDismiss() }
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f), modifier = Modifier.padding(horizontal = 14.dp))
+                    MenuListRow(Icons.Outlined.Bookmark, "Bookmarks & Pinned Sites", "menu_open_bookmarks", onOpenBookmarks)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f), modifier = Modifier.padding(horizontal = 14.dp))
+                    MenuListRow(Icons.Outlined.History, "Browsing History", "menu_open_history", onOpenHistory)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f), modifier = Modifier.padding(horizontal = 14.dp))
+                    MenuListRow(Icons.Outlined.Download, "Downloads & Offline Sites", "menu_open_downloads", onOpenDownloads)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f), modifier = Modifier.padding(horizontal = 14.dp))
+                    MenuListRow(Icons.Outlined.Settings, "Settings & Updates", "menu_open_settings", onOpenSettings)
+                }
             }
-            MenuListRow(
-                icon = Icons.Outlined.PictureAsPdf,
-                title = "Open PDF Document",
-                tag = "menu_open_pdf",
-                onClick = { onOpenPdfPicker(); onDismiss() }
-            )
-            MenuListRow(Icons.Outlined.Bookmark, "Bookmarks & Speed Dial", "menu_open_bookmarks", onOpenBookmarks)
-            MenuListRow(Icons.Outlined.History, "Browsing History", "menu_open_history", onOpenHistory)
-            MenuListRow(Icons.Outlined.Download, "Downloads & Offline Sites", "menu_open_downloads", onOpenDownloads)
-            MenuListRow(Icons.Outlined.Settings, "Settings & Self-Updater", "menu_open_settings", onOpenSettings)
-            Spacer(Modifier.height(12.dp))
+
+            Spacer(Modifier.height(8.dp))
         }
     }
 }
@@ -614,8 +711,12 @@ private fun MenuQuickAction(
     Surface(
         onClick = onClick,
         enabled = enabled,
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = if (enabled) 0.7f else 0.3f),
+        shape = RoundedCornerShape(12.dp),
+        color = if (enabled) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        border = BorderStroke(
+            width = 1.dp,
+            color = MaterialTheme.colorScheme.outline.copy(alpha = if (enabled) 1f else 0.45f)
+        ),
         modifier = modifier.heightIn(min = 64.dp)
     ) {
         Column(
@@ -623,9 +724,20 @@ private fun MenuQuickAction(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
-            Icon(icon, contentDescription = label, modifier = Modifier.size(22.dp))
-            Spacer(Modifier.height(4.dp))
-            Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                modifier = Modifier.size(21.dp)
+            )
+            Spacer(Modifier.height(5.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -642,13 +754,26 @@ private fun MenuListRow(
             .fillMaxWidth()
             .heightIn(min = 52.dp)
             .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 12.dp)
+            .padding(horizontal = 14.dp, vertical = 10.dp)
             .testTag(tag),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Icon(icon, contentDescription = null, modifier = Modifier.size(22.dp))
-        Spacer(Modifier.width(14.dp))
-        Text(title, style = MaterialTheme.typography.bodyLarge)
+        Box(
+            modifier = Modifier
+                .size(32.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
     }
 }
 
@@ -662,12 +787,16 @@ fun ContextElementSheet(
     onCopyUrl: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.background
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 8.dp)
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             val headerTitle = element.title?.takeIf { it.isNotBlank() }
                 ?: element.altText?.takeIf { it.isNotBlank() }
@@ -676,75 +805,83 @@ fun ContextElementSheet(
                 ?: "Page Element"
             Text(
                 text = headerTitle,
-                style = MaterialTheme.typography.titleMedium,
+                style = MaterialTheme.typography.titleLarge,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
+
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                    element.srcUri?.let { src ->
+                        MenuListRow(
+                            icon = Icons.Outlined.Download,
+                            title = "Download Image / Media",
+                            tag = "context_download_image"
+                        ) {
+                            onDownloadUrl(src, null)
+                            onDismiss()
+                        }
+                    }
+                    element.linkUri?.let { link ->
+                        MenuListRow(
+                            icon = Icons.Outlined.Download,
+                            title = "Download Linked File",
+                            tag = "context_download_link"
+                        ) {
+                            onDownloadUrl(link, null)
+                            onDismiss()
+                        }
+                        MenuListRow(
+                            icon = Icons.Outlined.DownloadForOffline,
+                            title = "Pre-download & Open Site Offline",
+                            tag = "context_predownload_site"
+                        ) {
+                            onPreDownloadSite(link)
+                            onDismiss()
+                        }
+                        MenuListRow(
+                            icon = Icons.AutoMirrored.Outlined.OpenInNew,
+                            title = "Open in New Tab",
+                            tag = "context_open_new_tab"
+                        ) {
+                            onOpenNewTab(link, false)
+                            onDismiss()
+                        }
+                        MenuListRow(
+                            icon = Icons.Rounded.PrivacyTip,
+                            title = "Open in Incognito Shield Tab",
+                            tag = "context_open_incognito_tab"
+                        ) {
+                            onOpenNewTab(link, true)
+                            onDismiss()
+                        }
+                        MenuListRow(
+                            icon = Icons.Outlined.ContentCopy,
+                            title = "Copy Link Address",
+                            tag = "context_copy_link"
+                        ) {
+                            onCopyUrl(link)
+                            onDismiss()
+                        }
+                    } ?: element.srcUri?.let { src ->
+                        MenuListRow(
+                            icon = Icons.Outlined.ContentCopy,
+                            title = "Copy Media URL",
+                            tag = "context_copy_src"
+                        ) {
+                            onCopyUrl(src)
+                            onDismiss()
+                        }
+                    }
+                }
+            }
+
             Spacer(Modifier.height(10.dp))
-
-            element.srcUri?.let { src ->
-                MenuListRow(
-                    icon = Icons.Outlined.Download,
-                    title = "Download Image / Media",
-                    tag = "context_download_image"
-                ) {
-                    onDownloadUrl(src, null)
-                    onDismiss()
-                }
-            }
-            element.linkUri?.let { link ->
-                MenuListRow(
-                    icon = Icons.Outlined.Download,
-                    title = "Download Linked File",
-                    tag = "context_download_link"
-                ) {
-                    onDownloadUrl(link, null)
-                    onDismiss()
-                }
-                MenuListRow(
-                    icon = Icons.Outlined.DownloadForOffline,
-                    title = "Pre-download & Open Site Offline",
-                    tag = "context_predownload_site"
-                ) {
-                    onPreDownloadSite(link)
-                    onDismiss()
-                }
-                MenuListRow(
-                    icon = Icons.AutoMirrored.Outlined.OpenInNew,
-                    title = "Open in New Tab",
-                    tag = "context_open_new_tab"
-                ) {
-                    onOpenNewTab(link, false)
-                    onDismiss()
-                }
-                MenuListRow(
-                    icon = Icons.Rounded.PrivacyTip,
-                    title = "Open in Incognito Shield Tab",
-                    tag = "context_open_incognito_tab"
-                ) {
-                    onOpenNewTab(link, true)
-                    onDismiss()
-                }
-                MenuListRow(
-                    icon = Icons.Outlined.ContentCopy,
-                    title = "Copy Link Address",
-                    tag = "context_copy_link"
-                ) {
-                    onCopyUrl(link)
-                    onDismiss()
-                }
-            } ?: element.srcUri?.let { src ->
-                MenuListRow(
-                    icon = Icons.Outlined.ContentCopy,
-                    title = "Copy Media URL",
-                    tag = "context_copy_src"
-                ) {
-                    onCopyUrl(src)
-                    onDismiss()
-                }
-            }
-
-            Spacer(Modifier.height(14.dp))
         }
     }
 }
@@ -761,7 +898,10 @@ fun BookmarksSheet(
     onDeleteBookmark: (Long) -> Unit,
     onDismiss: () -> Unit
 ) {
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.background
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -808,34 +948,66 @@ fun BookmarksSheet(
             }
             Spacer(Modifier.height(10.dp))
             if (bookmarks.isEmpty()) {
-                Text(
-                    "No saved bookmarks yet. You can also import an HTML bookmarks file.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        "No saved bookmarks yet. You can also import an HTML bookmarks file.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(18.dp)
+                    )
+                }
             } else {
-                LazyColumn(modifier = Modifier.heightIn(max = 400.dp)) {
+                LazyColumn(
+                    modifier = Modifier.heightIn(max = 400.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     items(bookmarks, key = { it.id }) { item ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 54.dp)
-                                .clickable { onOpenUrl(item.url); onDismiss() }
-                                .padding(vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        Surface(
+                            onClick = { onOpenUrl(item.url); onDismiss() },
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(item.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(item.url, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                            IconButton(onClick = { onPinToHomeScreen(item.title, item.url); onDismiss() }) {
-                                Icon(Icons.Outlined.AddToHomeScreen, contentDescription = "Add to home screen", modifier = Modifier.size(20.dp))
-                            }
-                            IconButton(onClick = { onPreDownloadUrl(item.url); onDismiss() }) {
-                                Icon(Icons.Outlined.DownloadForOffline, contentDescription = "Pre-download & open offline", modifier = Modifier.size(20.dp))
-                            }
-                            IconButton(onClick = { onDeleteBookmark(item.id) }) {
-                                Icon(Icons.Outlined.Delete, contentDescription = "Remove bookmark", modifier = Modifier.size(20.dp))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 58.dp)
+                                    .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(MaterialTheme.colorScheme.primaryContainer),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = item.title.take(1).uppercase(),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                }
+                                Spacer(Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(item.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(item.url, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                IconButton(onClick = { onPinToHomeScreen(item.title, item.url); onDismiss() }) {
+                                    Icon(Icons.Outlined.AddToHomeScreen, contentDescription = "Add to home screen", modifier = Modifier.size(20.dp))
+                                }
+                                IconButton(onClick = { onPreDownloadUrl(item.url); onDismiss() }) {
+                                    Icon(Icons.Outlined.DownloadForOffline, contentDescription = "Pre-download & open offline", modifier = Modifier.size(20.dp))
+                                }
+                                IconButton(onClick = { onDeleteBookmark(item.id) }) {
+                                    Icon(Icons.Outlined.Delete, contentDescription = "Remove bookmark", modifier = Modifier.size(20.dp))
+                                }
                             }
                         }
                     }
@@ -868,7 +1040,10 @@ fun HistorySheet(
         }
     }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.background
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -883,7 +1058,7 @@ fun HistorySheet(
                 Text(stringResource(R.string.history_title), style = MaterialTheme.typography.headlineSmall)
                 if (history.isNotEmpty()) {
                     TextButton(onClick = onClearAll, modifier = Modifier.heightIn(min = 48.dp)) {
-                        Text("Clear All")
+                        Text("Clear All", color = MaterialTheme.colorScheme.error)
                     }
                 }
             }
@@ -901,30 +1076,40 @@ fun HistorySheet(
                     }
                 },
                 singleLine = true,
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(12.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("history_search_input")
             )
             Spacer(Modifier.height(10.dp))
             if (filteredHistory.isEmpty()) {
-                Text(
-                    text = if (history.isEmpty()) "No history recorded." else "No matching history or URLs found.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(vertical = 12.dp)
-                )
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = if (history.isEmpty()) "No history recorded." else "No matching history or URLs found.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(18.dp)
+                    )
+                }
             } else {
                 val groupedHistory = remember(filteredHistory) {
                     HistoryGroupingHelper.groupHistoryByDate(filteredHistory)
                 }
-                LazyColumn(modifier = Modifier.heightIn(max = 400.dp)) {
+                LazyColumn(
+                    modifier = Modifier.heightIn(max = 400.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     groupedHistory.forEach { (bucket, entries) ->
                         item(key = "history_header_${bucket.name}") {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(top = 10.dp, bottom = 4.dp),
+                                    .padding(top = 8.dp, bottom = 2.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
@@ -942,57 +1127,72 @@ fun HistorySheet(
                                 )
                                 HorizontalDivider(
                                     modifier = Modifier.weight(1f),
-                                    color = MaterialTheme.colorScheme.surfaceVariant
+                                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)
                                 )
                             }
                         }
                         items(entries, key = { it.id }) { entry ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 56.dp)
-                                    .clickable { onOpenUrl(entry.url); onDismiss() }
-                                    .padding(vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                            Surface(
+                                onClick = { onOpenUrl(entry.url); onDismiss() },
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.History,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                                Spacer(Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = entry.title.ifBlank { entry.url },
-                                        style = MaterialTheme.typography.titleMedium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = entry.url,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                IconButton(
-                                    onClick = { onPreDownloadUrl(entry.url); onDismiss() },
-                                    modifier = Modifier.testTag("history_download_${entry.id}")
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 56.dp)
+                                        .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.DownloadForOffline,
-                                        contentDescription = "Save page offline",
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
-                                IconButton(onClick = { onDeleteItem(entry.id) }) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Delete,
-                                        contentDescription = "Delete history entry",
-                                        modifier = Modifier.size(20.dp)
-                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(32.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(MaterialTheme.colorScheme.surfaceVariant),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.History,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    Spacer(Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = entry.title.ifBlank { entry.url },
+                                            style = MaterialTheme.typography.titleMedium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = entry.url,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onPreDownloadUrl(entry.url); onDismiss() },
+                                        modifier = Modifier.testTag("history_download_${entry.id}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.DownloadForOffline,
+                                            contentDescription = "Save page offline",
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                    IconButton(onClick = { onDeleteItem(entry.id) }) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Delete,
+                                            contentDescription = "Delete history entry",
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1009,21 +1209,41 @@ fun HistorySheet(
 fun DownloadsSheet(
     downloads: List<DownloadEntity>,
     offlineSites: List<OfflineSiteEntity>,
+    signedInSites: List<SignedInSiteRecord>,
+    storageBreakdown: StorageUsageBreakdown,
     onOpenDownload: (DownloadEntity) -> Unit,
+    onOpenSourceSite: (String) -> Unit,
     onCancelDownload: (Long) -> Unit,
     onRetryDownload: (DownloadEntity) -> Unit,
     onDeleteDownload: (Long) -> Unit,
     onOpenPdfPicker: () -> Unit,
     onOpenOfflineSite: (OfflineSiteEntity) -> Unit,
     onOpenOfflinePages: (OfflineSiteEntity) -> Unit,
+    onSaveOfflineSiteUrl: (String) -> Unit,
+    onSaveSignedInSiteOffline: (String) -> Unit,
+    onRemoveSignedInSite: (String) -> Unit,
     onPinToHomeScreen: (String, String) -> Unit,
     onSyncAllOffline: () -> Unit,
+    onClearWebCache: () -> Unit,
     onDeleteOfflineSite: (OfflineSiteEntity) -> Unit,
     onDismiss: () -> Unit
 ) {
     var selectedSection by remember { mutableIntStateOf(0) }
+    val savedOfflineSites = remember(offlineSites) {
+        offlineSites
+            .filter { it.localHtmlPath.isNotBlank() }
+            .sortedWith(compareByDescending<OfflineSiteEntity> { it.isAuthenticatedSnapshot }.thenByDescending { it.lastSyncedAt })
+    }
+    val trackedOnlySites = remember(offlineSites) {
+        offlineSites
+            .filter { it.localHtmlPath.isBlank() }
+            .sortedByDescending { it.visitCount }
+    }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.background
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1045,7 +1265,7 @@ fun DownloadsSheet(
                         Spacer(Modifier.width(4.dp))
                         Text("Open PDF")
                     }
-                } else if (offlineSites.isNotEmpty()) {
+                } else if (savedOfflineSites.isNotEmpty()) {
                     TextButton(
                         onClick = onSyncAllOffline,
                         modifier = Modifier.heightIn(min = 48.dp).testTag("sync_all_offline_button")
@@ -1068,7 +1288,7 @@ fun DownloadsSheet(
                 FilterChip(
                     selected = selectedSection == 1,
                     onClick = { selectedSection = 1 },
-                    label = { Text("Offline Sites (${offlineSites.size})") },
+                    label = { Text("Offline Sites (${savedOfflineSites.size})") },
                     modifier = Modifier.heightIn(min = 48.dp).testTag("downloads_offline_tab")
                 )
             }
@@ -1076,9 +1296,24 @@ fun DownloadsSheet(
 
             if (selectedSection == 0) {
                 if (downloads.isEmpty()) {
-                    Text("No downloaded files yet. Saved files go to Downloads/SakeAura.", style = MaterialTheme.typography.bodyMedium)
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            "No downloaded files yet. Saved files go to Downloads/SakeAura.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(18.dp)
+                        )
+                    }
                 } else {
-                    LazyColumn(modifier = Modifier.heightIn(max = 380.dp)) {
+                    LazyColumn(
+                        modifier = Modifier.heightIn(max = 380.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         items(downloads, key = { it.id }) { dl ->
                             val isPdf = dl.mimeType.contains("pdf", ignoreCase = true) ||
                                 dl.fileName.endsWith(".pdf", ignoreCase = true)
@@ -1100,6 +1335,13 @@ fun DownloadsSheet(
                             } else {
                                 formatTransferBytes(dl.downloadedBytes)
                             }
+                            val hasHttpSource = dl.sourceUrl.startsWith("http://", ignoreCase = true) ||
+                                dl.sourceUrl.startsWith("https://", ignoreCase = true)
+                            val sourceHost = remember(dl.sourceUrl) {
+                                if (hasHttpSource) {
+                                    runCatching { Uri.parse(dl.sourceUrl).host?.removePrefix("www.") }.getOrNull().orEmpty()
+                                } else ""
+                            }
                             val statusLine = buildString {
                                 append(
                                     when (dl.status) {
@@ -1112,95 +1354,141 @@ fun DownloadsSheet(
                                 )
                                 append(" • ")
                                 append(sizeLabel)
-                                if (isCompleted && isPdf) append(" • Tap to view PDF")
+                                if (sourceHost.isNotBlank()) {
+                                    append(" • ")
+                                    append(sourceHost)
+                                } else if (isCompleted && isPdf) {
+                                    append(" • Tap to view PDF")
+                                }
                             }
 
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable(enabled = isCompleted) { onOpenDownload(dl) }
-                                    .padding(vertical = 8.dp)
+                            Surface(
+                                onClick = { if (isCompleted) onOpenDownload(dl) },
+                                enabled = isCompleted,
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                Row(
+                                Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .heightIn(min = 48.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                                        .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = if (isPdf) Icons.Outlined.PictureAsPdf else Icons.Outlined.Download,
-                                        contentDescription = null,
-                                        tint = if (isPdf) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(22.dp)
-                                    )
-                                    Spacer(Modifier.width(12.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = dl.fileName,
-                                            style = MaterialTheme.typography.titleMedium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = statusLine,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = statusColor,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(34.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(
+                                                    if (isPdf) MaterialTheme.colorScheme.primaryContainer
+                                                    else MaterialTheme.colorScheme.surfaceVariant
+                                                ),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = if (isPdf) Icons.Outlined.PictureAsPdf else Icons.Outlined.Download,
+                                                contentDescription = null,
+                                                tint = if (isPdf) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        Spacer(Modifier.width(12.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = dl.fileName,
+                                                style = MaterialTheme.typography.titleMedium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = statusLine,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = statusColor,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            if (sourceHost.isNotBlank()) {
+                                                Text(
+                                                    text = dl.sourceUrl,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                        if (hasHttpSource) {
+                                            IconButton(
+                                                onClick = { onOpenSourceSite(dl.sourceUrl); onDismiss() },
+                                                modifier = Modifier.testTag("open_download_source_${dl.id}")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
+                                                    contentDescription = "Open source site",
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                            }
+                                        }
+                                        if (isDownloading) {
+                                            IconButton(
+                                                onClick = { onCancelDownload(dl.id) },
+                                                modifier = Modifier.testTag("cancel_download_${dl.id}")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Outlined.Close,
+                                                    contentDescription = "Cancel download",
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                            }
+                                        } else if (canRetry && dl.sourceUrl.isNotBlank()) {
+                                            IconButton(
+                                                onClick = { onRetryDownload(dl) },
+                                                modifier = Modifier.testTag("retry_download_${dl.id}")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Outlined.Refresh,
+                                                    contentDescription = "Retry download",
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                            }
+                                        }
+                                        IconButton(
+                                            onClick = { onDeleteDownload(dl.id) },
+                                            modifier = Modifier.testTag("delete_download_${dl.id}")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.Delete,
+                                                contentDescription = "Remove download record",
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
                                     }
                                     if (isDownloading) {
-                                        IconButton(
-                                            onClick = { onCancelDownload(dl.id) },
-                                            modifier = Modifier.testTag("cancel_download_${dl.id}")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Outlined.Close,
-                                                contentDescription = "Cancel download",
-                                                modifier = Modifier.size(20.dp)
+                                        Spacer(Modifier.height(6.dp))
+                                        if (hasTotal) {
+                                            LinearProgressIndicator(
+                                                progress = { progress },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(end = 8.dp)
+                                                    .testTag("download_progress_${dl.id}")
+                                            )
+                                        } else {
+                                            LinearProgressIndicator(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(end = 8.dp)
+                                                    .testTag("download_progress_${dl.id}")
                                             )
                                         }
-                                    } else if (canRetry && dl.sourceUrl.isNotBlank()) {
-                                        IconButton(
-                                            onClick = { onRetryDownload(dl) },
-                                            modifier = Modifier.testTag("retry_download_${dl.id}")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Outlined.Refresh,
-                                                contentDescription = "Retry download",
-                                                tint = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(20.dp)
-                                            )
-                                        }
-                                    }
-                                    IconButton(
-                                        onClick = { onDeleteDownload(dl.id) },
-                                        modifier = Modifier.testTag("delete_download_${dl.id}")
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Outlined.Delete,
-                                            contentDescription = "Remove download record",
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                    }
-                                }
-                                if (isDownloading) {
-                                    Spacer(Modifier.height(4.dp))
-                                    if (hasTotal) {
-                                        LinearProgressIndicator(
-                                            progress = { progress },
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(start = 34.dp, end = 8.dp)
-                                                .testTag("download_progress_${dl.id}")
-                                        )
-                                    } else {
-                                        LinearProgressIndicator(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(start = 34.dp, end = 8.dp)
-                                                .testTag("download_progress_${dl.id}")
-                                        )
                                     }
                                 }
                             }
@@ -1208,62 +1496,299 @@ fun DownloadsSheet(
                     }
                 }
             } else {
-                if (offlineSites.isEmpty()) {
-                    Text(
-                        "No saved pages yet. Tap the download icon in the address bar or use Settings to save pages for instant app-like offline opening. Sync runs only when you tap Sync.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                val offlineSizeText = OfflineSiteManager.formatBytes(
+                    storageBreakdown.offlineBundlesBytes.takeIf { it > 0L }
+                        ?: savedOfflineSites.sumOf { it.sizeBytes }
+                )
+                val cacheSizeText = OfflineSiteManager.formatBytes(storageBreakdown.webCacheBytes)
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.65f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 10.dp)
+                        .testTag("downloads_storage_breakdown_card")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Storage Used",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Offline: $offlineSizeText • Cache: $cacheSizeText",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        TextButton(
+                            onClick = onClearWebCache,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("downloads_clear_web_cache_button")
+                        ) {
+                            Text("Clear Cache")
+                        }
+                    }
+                }
+
+                if (savedOfflineSites.isEmpty() && trackedOnlySites.isEmpty() && signedInSites.isEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            "No saved pages yet. Tap the download icon in the address bar on any signed-in or live page to save it offline.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(18.dp)
+                        )
+                    }
                 } else {
                     val fmt = remember { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT) }
-                    LazyColumn(modifier = Modifier.heightIn(max = 380.dp)) {
-                        items(offlineSites, key = { it.normalizedUrl }) { site ->
-                            val syncText = if (site.lastSyncedAt > 0L) {
-                                "Synced ${fmt.format(Date(site.lastSyncedAt))}"
-                            } else {
-                                "Tracked (${site.visitCount} visit)"
+                    LazyColumn(
+                        modifier = Modifier.heightIn(max = 420.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (signedInSites.isNotEmpty()) {
+                            item(key = "signed_in_quick_header") {
+                                Text(
+                                    text = "Signed-In Sites • 1-Tap Offline Save",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(start = 4.dp, bottom = 2.dp)
+                                )
                             }
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 56.dp)
-                                    .clickable { onOpenOfflineSite(site); onDismiss() }
-                                    .padding(vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(site.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    val sizeLabel = if (site.sizeBytes >= 1024L * 1024L) {
-                                        String.format(java.util.Locale.US, "%.1f MB", site.sizeBytes / (1024f * 1024f))
-                                    } else {
-                                        "${(site.sizeBytes / 1024L).coerceAtLeast(1L)} KB"
-                                    }
-                                    val pageLabel = if (site.pageCount > 1) "${site.pageCount} pages" else "1 page"
-                                    val authBadge = if (site.isAuthenticatedSnapshot) " • Signed-in" else ""
-                                    Text(
-                                        text = "$pageLabel • $sizeLabel$authBadge • $syncText",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (site.isAuthenticatedSnapshot) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                            items(signedInSites, key = { "signed_${it.host}" }) { record ->
+                                val savedMatch = savedOfflineSites.firstOrNull {
+                                    it.host.equals(record.host, ignoreCase = true)
                                 }
-                                IconButton(
-                                    onClick = { onOpenOfflinePages(site); onDismiss() },
-                                    modifier = Modifier.testTag("offline_site_pages_button")
+                                Surface(
+                                    onClick = { onOpenSourceSite(record.url); onDismiss() },
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("downloads_signed_in_card_${record.host}")
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Outlined.List,
-                                        contentDescription = "Browse saved pages",
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(20.dp)
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 58.dp)
+                                            .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(34.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(MaterialTheme.colorScheme.primaryContainer),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.VerifiedUser,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        Spacer(Modifier.width(12.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = record.title.ifBlank { record.host },
+                                                style = MaterialTheme.typography.titleMedium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = if (savedMatch != null) {
+                                                    "${record.host} • Saved offline"
+                                                } else {
+                                                    "${record.host} • Tap to save offline"
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (savedMatch != null) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { onSaveSignedInSiteOffline(record.url) },
+                                            modifier = Modifier.testTag("downloads_save_signed_in_${record.host}")
+                                        ) {
+                                            Icon(
+                                                imageVector = if (savedMatch != null) Icons.Filled.OfflinePin else Icons.Outlined.DownloadForOffline,
+                                                contentDescription = "Save ${record.host} offline",
+                                                tint = if (savedMatch != null) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { onRemoveSignedInSite(record.host) },
+                                            modifier = Modifier.testTag("downloads_remove_signed_in_${record.host}")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.Close,
+                                                contentDescription = "Remove ${record.host} from signed-in list",
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (savedOfflineSites.isEmpty()) {
+                            item {
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = MaterialTheme.colorScheme.surface,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        "No offline bundles saved yet. Tap the download icon on any signed-in site above or in the address bar.",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(14.dp)
                                     )
                                 }
-                                IconButton(onClick = { onPinToHomeScreen(site.title, site.normalizedUrl); onDismiss() }) {
-                                    Icon(Icons.Outlined.AddToHomeScreen, contentDescription = "Add to home screen", modifier = Modifier.size(20.dp))
+                            }
+                        }
+                        items(savedOfflineSites, key = { it.normalizedUrl }) { site ->
+                            val syncText = if (site.lastSyncedAt > 0L) {
+                                "Saved ${fmt.format(Date(site.lastSyncedAt))}"
+                            } else {
+                                "Saved"
+                            }
+                            Surface(
+                                onClick = { onOpenOfflineSite(site); onDismiss() },
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 58.dp)
+                                        .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(MaterialTheme.colorScheme.secondaryContainer),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.OfflinePin,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.secondary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    Spacer(Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(site.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        val sizeLabel = if (site.sizeBytes >= 1024L * 1024L) {
+                                            String.format(java.util.Locale.US, "%.1f MB", site.sizeBytes / (1024f * 1024f))
+                                        } else {
+                                            "${(site.sizeBytes / 1024L).coerceAtLeast(1L)} KB"
+                                        }
+                                        val pageLabel = if (site.pageCount > 1) "${site.pageCount} pages" else "1 page"
+                                        val authBadge = if (site.isAuthenticatedSnapshot) " • Signed-in" else ""
+                                        Text(
+                                            text = "$pageLabel • $sizeLabel$authBadge • $syncText",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (site.isAuthenticatedSnapshot) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onOpenOfflinePages(site); onDismiss() },
+                                        modifier = Modifier.testTag("offline_site_pages_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Outlined.List,
+                                            contentDescription = "Browse saved pages",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                    IconButton(onClick = { onPinToHomeScreen(site.title, site.normalizedUrl); onDismiss() }) {
+                                        Icon(Icons.Outlined.AddToHomeScreen, contentDescription = "Add to home screen", modifier = Modifier.size(20.dp))
+                                    }
+                                    IconButton(onClick = { onDeleteOfflineSite(site) }) {
+                                        Icon(Icons.Outlined.Delete, contentDescription = "Remove offline site", modifier = Modifier.size(20.dp))
+                                    }
                                 }
-                                IconButton(onClick = { onDeleteOfflineSite(site) }) {
-                                    Icon(Icons.Outlined.Delete, contentDescription = "Remove offline site", modifier = Modifier.size(20.dp))
+                            }
+                        }
+
+                        if (trackedOnlySites.isNotEmpty()) {
+                            item {
+                                Text(
+                                    text = "Visited sites (not saved offline yet)",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(top = 6.dp, start = 4.dp)
+                                )
+                            }
+                            items(trackedOnlySites.take(10), key = { "tracked_${it.normalizedUrl}" }) { site ->
+                                Surface(
+                                    onClick = { onOpenSourceSite(site.normalizedUrl); onDismiss() },
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = MaterialTheme.colorScheme.surface,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 54.dp)
+                                            .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(site.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text(
+                                                text = "${site.host.ifBlank { site.normalizedUrl }} • ${site.visitCount} visit(s)",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { onSaveOfflineSiteUrl(site.normalizedUrl) },
+                                            modifier = Modifier.testTag("save_tracked_site_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.DownloadForOffline,
+                                                contentDescription = "Save site offline",
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
+                                        IconButton(onClick = { onDeleteOfflineSite(site) }) {
+                                            Icon(Icons.Outlined.Delete, contentDescription = "Remove visited site", modifier = Modifier.size(20.dp))
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1282,6 +1807,7 @@ fun SettingsSheet(
     accountState: AccountAuthUiState,
     preferences: BrowserPreferences,
     offlineSites: List<OfflineSiteEntity>,
+    storageBreakdown: StorageUsageBreakdown,
     bundleProgress: OfflineBundleProgress,
     liveSessionCount: Int,
     hibernatedTabCount: Int,
@@ -1297,6 +1823,10 @@ fun SettingsSheet(
     onToggleBottomAddressBar: (Boolean) -> Unit,
     onToggleDarkWebPages: (Boolean) -> Unit,
     onToggleLockIncognito: (Boolean) -> Unit,
+    onAddBlocklistDomain: (String) -> Unit,
+    onRemoveBlocklistDomain: (String) -> Unit,
+    onAddAllowlistDomain: (String) -> Unit,
+    onRemoveAllowlistDomain: (String) -> Unit,
     onClearBrowsingData: () -> Unit,
     onToggleBlockAutoplay: (Boolean) -> Unit,
     onToggleOpenSavedAsApp: (Boolean) -> Unit,
@@ -1309,13 +1839,17 @@ fun SettingsSheet(
     onCancelOfflineBundle: () -> Unit,
     onDownloadAllSpeedDials: () -> Unit,
     onSyncAllOffline: () -> Unit,
+    onClearWebCache: () -> Unit,
     onClearOfflineCache: () -> Unit,
     onCheckUpdates: () -> Unit,
     onDownloadUpdate: (ReleaseMetadata) -> Unit,
     onInstallReadyUpdate: (UpdateState.ReadyToInstall) -> Unit,
     onDismiss: () -> Unit
 ) {
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.background
+    ) {
         LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1346,6 +1880,7 @@ fun SettingsSheet(
                     activeUrl = activeUrl,
                     preferences = preferences,
                     offlineSites = offlineSites,
+                    storageBreakdown = storageBreakdown,
                     bundleProgress = bundleProgress,
                     onToggleAutoCache = onToggleAutoCacheRepeat,
                     onToggleFullBundle = onToggleOfflineFullBundle,
@@ -1353,6 +1888,7 @@ fun SettingsSheet(
                     onCancelDownload = onCancelOfflineBundle,
                     onDownloadAllSpeedDials = onDownloadAllSpeedDials,
                     onSyncAllOffline = onSyncAllOffline,
+                    onClearWebCache = onClearWebCache,
                     onClearCache = onClearOfflineCache
                 )
             }
@@ -1371,6 +1907,17 @@ fun SettingsSheet(
             }
 
             item {
+                DomainRulesSettingsCard(
+                    activeUrl = activeUrl,
+                    preferences = preferences,
+                    onAddBlocklistDomain = onAddBlocklistDomain,
+                    onRemoveBlocklistDomain = onRemoveBlocklistDomain,
+                    onAddAllowlistDomain = onAddAllowlistDomain,
+                    onRemoveAllowlistDomain = onRemoveAllowlistDomain
+                )
+            }
+
+            item {
                 AppearanceAndPrivacyCard(
                     preferences = preferences,
                     onSelectThemeMode = onSelectThemeMode,
@@ -1383,25 +1930,31 @@ fun SettingsSheet(
 
             item {
                 Card(
-                    shape = RoundedCornerShape(18.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                 ) {
-                    Column(modifier = Modifier.padding(14.dp)) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text("SafeSearch Engine (Locked Active)", style = MaterialTheme.typography.titleMedium)
-                        Spacer(Modifier.height(6.dp))
                         SearchEngine.entries.forEach { engine ->
-                            Row(
+                            val selected = preferences.searchEngine == engine
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)
+                                else Color.Transparent,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .heightIn(min = 48.dp)
-                                    .clickable { onSelectSearchEngine(engine) },
-                                verticalAlignment = Alignment.CenterVertically
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { onSelectSearchEngine(engine) }
                             ) {
-                                RadioButton(
-                                    selected = preferences.searchEngine == engine,
-                                    onClick = { onSelectSearchEngine(engine) }
-                                )
-                                Text(engine.displayName, style = MaterialTheme.typography.bodyLarge)
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    RadioButton(
+                                        selected = selected,
+                                        onClick = { onSelectSearchEngine(engine) }
+                                    )
+                                    Text(engine.displayName, style = MaterialTheme.typography.bodyLarge)
+                                }
                             }
                         }
                     }
@@ -1410,27 +1963,29 @@ fun SettingsSheet(
 
             item {
                 Card(
-                    shape = RoundedCornerShape(18.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                 ) {
-                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("Desktop Mode by Default", style = MaterialTheme.typography.bodyLarge)
+                            Text("Desktop Mode by Default", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
                             Switch(
                                 checked = preferences.desktopModeByDefault,
                                 onCheckedChange = onToggleDesktopDefault
                             )
                         }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
                         Row(
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("Auto-check GitHub Updates", style = MaterialTheme.typography.bodyLarge)
+                            Text("Auto-check GitHub Updates", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
                             Switch(
                                 checked = preferences.autoCheckUpdates,
                                 onCheckedChange = onToggleAutoCheckUpdates
@@ -1442,14 +1997,23 @@ fun SettingsSheet(
 
             item {
                 Card(
-                    shape = RoundedCornerShape(18.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                 ) {
-                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Outlined.SystemUpdate, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                            Spacer(Modifier.width(8.dp))
-                            Text("GitHub Self-Updater (Ahsantcr/sakeAura)", style = MaterialTheme.typography.titleMedium)
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(MaterialTheme.colorScheme.primaryContainer),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(Icons.Outlined.SystemUpdate, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            Text("Software Updates", style = MaterialTheme.typography.titleMedium)
                         }
                         when (updateState) {
                             is UpdateState.Idle -> {
@@ -1520,18 +2084,31 @@ fun SettingsSheet(
 
             item {
                 Card(
-                    shape = RoundedCornerShape(18.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f))
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                 ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                        modifier = Modifier.fillMaxWidth().padding(16.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            imageVector = Icons.Outlined.VerifiedUser,
-                            contentDescription = null,
-                            tint = if (companionStatus.isSignatureTrusted) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    if (companionStatus.isSignatureTrusted) MaterialTheme.colorScheme.secondaryContainer
+                                    else MaterialTheme.colorScheme.surfaceVariant
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.VerifiedUser,
+                                contentDescription = null,
+                                tint = if (companionStatus.isSignatureTrusted) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                         Spacer(Modifier.width(12.dp))
                         Column {
                             Text("Companion Policy Bridge", style = MaterialTheme.typography.titleMedium)
@@ -1544,7 +2121,7 @@ fun SettingsSheet(
                                     else ->
                                         "Standalone mode (${preferences.blockedThreatCount} threats intercepted)"
                                 },
-                                style = MaterialTheme.typography.labelMedium,
+                                style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
@@ -1576,7 +2153,10 @@ fun OfflineBundlePagesSheet(
     onOpenLive: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.background
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1618,12 +2198,12 @@ fun OfflineBundlePagesSheet(
             }
 
             Spacer(Modifier.height(12.dp))
-            HorizontalDivider()
-            Spacer(Modifier.height(4.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+            Spacer(Modifier.height(8.dp))
 
             LazyColumn(
                 modifier = Modifier.heightIn(max = 380.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(pages, key = { it.relPath }) { page ->
                     val isCurrent = !activeUrl.isNullOrBlank() &&
@@ -1631,15 +2211,20 @@ fun OfflineBundlePagesSheet(
                             .equals(page.originalUrl.substringBefore('#').trimEnd('/'), ignoreCase = true)
                     Surface(
                         onClick = { onSelectPage(page) },
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(12.dp),
                         color = if (isCurrent) {
-                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
                         } else {
                             MaterialTheme.colorScheme.surface
                         },
+                        border = BorderStroke(
+                            width = if (isCurrent) 1.5.dp else 1.dp,
+                            color = if (isCurrent) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.outline
+                        ),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 52.dp)
+                            .heightIn(min = 54.dp)
                             .testTag("offline_bundle_page_item")
                     ) {
                         Row(
@@ -1659,7 +2244,7 @@ fun OfflineBundlePagesSheet(
                                 Text(
                                     text = page.displayLabel,
                                     style = MaterialTheme.typography.bodyLarge,
-                                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
+                                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Medium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -1674,7 +2259,7 @@ fun OfflineBundlePagesSheet(
                             if (isCurrent) {
                                 Text(
                                     text = "Open",
-                                    style = MaterialTheme.typography.labelSmall,
+                                    style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.primary,
                                     fontWeight = FontWeight.SemiBold
                                 )
@@ -1695,6 +2280,12 @@ fun SiteInfoSheet(
     preferences: BrowserPreferences,
     onChangeTextZoom: (host: String, zoomPercent: Int) -> Unit,
     onCopyUrl: (String) -> Unit,
+    onSaveOffline: () -> Unit,
+    onMarkSignedIn: () -> Unit,
+    onSetSitePermission: (host: String, permKey: String, allow: Boolean) -> Unit,
+    onResetSitePermission: (host: String, permKey: String) -> Unit,
+    onToggleAllowlistDomain: (host: String, allow: Boolean) -> Unit,
+    onBlockDomain: (host: String) -> Unit,
     onSaveAsPdf: () -> Unit,
     onOpenOfflinePages: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -1710,11 +2301,20 @@ fun SiteInfoSheet(
     val currentZoom = preferences.siteTextZoomMap[host] ?: 100
     val isOffline = activeTab.isFastCacheActive
     val isHttps = activeTab.isSecure || activeTab.url.startsWith("https://", ignoreCase = true)
+    val isAllowlisted = host != "this-site" && host in preferences.customAllowlistDomains
+    val isSignedInTracked = host != "this-site" && preferences.signedInSites.any { it.host == host }
+    val savedPermsForHost = remember(preferences.sitePermissions, host) {
+        BrowserRepository.extractPermissionsForHost(preferences.sitePermissions, host)
+    }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.background
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -1724,28 +2324,30 @@ fun SiteInfoSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Surface(
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(12.dp),
                     color = when {
-                        activeTab.isIncognito -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.16f)
-                        isHttps -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.16f)
+                        activeTab.isIncognito -> MaterialTheme.colorScheme.tertiaryContainer
+                        isHttps -> MaterialTheme.colorScheme.secondaryContainer
                         else -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f)
                     },
                     modifier = Modifier.size(44.dp)
                 ) {
-                    Icon(
-                        imageVector = when {
-                            activeTab.isIncognito -> Icons.Rounded.PrivacyTip
-                            isHttps -> Icons.Outlined.Lock
-                            else -> Icons.Outlined.WarningAmber
-                        },
-                        contentDescription = null,
-                        tint = when {
-                            activeTab.isIncognito -> MaterialTheme.colorScheme.tertiary
-                            isHttps -> MaterialTheme.colorScheme.secondary
-                            else -> MaterialTheme.colorScheme.error
-                        },
-                        modifier = Modifier.padding(10.dp)
-                    )
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = when {
+                                activeTab.isIncognito -> Icons.Rounded.PrivacyTip
+                                isHttps -> Icons.Outlined.Lock
+                                else -> Icons.Outlined.WarningAmber
+                            },
+                            contentDescription = null,
+                            tint = when {
+                                activeTab.isIncognito -> MaterialTheme.colorScheme.tertiary
+                                isHttps -> MaterialTheme.colorScheme.secondary
+                                else -> MaterialTheme.colorScheme.error
+                            },
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
                 }
                 Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
@@ -1781,13 +2383,14 @@ fun SiteInfoSheet(
 
             Card(
                 shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
@@ -1797,11 +2400,11 @@ fun SiteInfoSheet(
                             modifier = Modifier.size(20.dp)
                         )
                         Spacer(Modifier.width(8.dp))
-                        Text("SakeAura Safety & Shield", style = MaterialTheme.typography.titleMedium)
+                        Text("Security & Privacy Shield", style = MaterialTheme.typography.titleMedium)
                     }
                     Text(
                         text = "SafeSearch locked on ${preferences.searchEngine.displayName} • Proxy, DoH & Adult Guard active",
-                        style = MaterialTheme.typography.labelMedium,
+                        style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Row(
@@ -1810,14 +2413,13 @@ fun SiteInfoSheet(
                     ) {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = MaterialTheme.colorScheme.surface,
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Column(modifier = Modifier.padding(10.dp)) {
+                            Column(modifier = Modifier.padding(12.dp)) {
                                 Text(
                                     text = "${preferences.blockedTrackerCount}",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold,
+                                    style = MaterialTheme.typography.titleLarge,
                                     color = MaterialTheme.colorScheme.secondary
                                 )
                                 Text("Trackers blocked", style = MaterialTheme.typography.labelSmall)
@@ -1825,17 +2427,54 @@ fun SiteInfoSheet(
                         }
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = MaterialTheme.colorScheme.surface,
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Column(modifier = Modifier.padding(10.dp)) {
+                            Column(modifier = Modifier.padding(12.dp)) {
                                 Text(
                                     text = "${preferences.blockedThreatCount}",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold,
+                                    style = MaterialTheme.typography.titleLarge,
                                     color = MaterialTheme.colorScheme.primary
                                 )
                                 Text("Threats blocked", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+
+                    if (host != "this-site") {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { onToggleAllowlistDomain(host, !isAllowlisted) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("site_info_allowlist_button")
+                            ) {
+                                Text(
+                                    text = if (isAllowlisted) "Allowlisted" else "Allow Domain",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    onBlockDomain(host)
+                                    onDismiss()
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("site_info_block_domain_button")
+                            ) {
+                                Text(
+                                    text = "Block Domain",
+                                    color = MaterialTheme.colorScheme.error,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
                     }
@@ -1844,13 +2483,14 @@ fun SiteInfoSheet(
 
             Card(
                 shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1865,13 +2505,19 @@ fun SiteInfoSheet(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        Text(
-                            text = "$currentZoom%",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.testTag("site_info_zoom_value")
-                        )
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer
+                        ) {
+                            Text(
+                                text = "$currentZoom%",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                                    .testTag("site_info_zoom_value")
+                            )
+                        }
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1911,6 +2557,126 @@ fun SiteInfoSheet(
                             Spacer(Modifier.width(4.dp))
                             Text("+10%")
                         }
+                    }
+                }
+            }
+
+            if (host != "this-site") {
+                val standardPermKeys = remember(savedPermsForHost) {
+                    val base = listOf(
+                        BrowserRepository.PERM_GEOLOCATION,
+                        BrowserRepository.PERM_NOTIFICATIONS,
+                        BrowserRepository.PERM_PROTECTED_MEDIA
+                    )
+                    (base + savedPermsForHost.map { it.first }).distinct()
+                }
+                val permLookup = remember(savedPermsForHost) { savedPermsForHost.toMap() }
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier.testTag("site_info_permissions_card")
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text("Site Permissions", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            text = if (savedPermsForHost.isEmpty()) {
+                                "Using default prompts for $host. Customize allow or block below."
+                            } else {
+                                "${savedPermsForHost.size} remembered rule(s) saved for $host"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        standardPermKeys.forEach { permKey ->
+                            val saved = permLookup[permKey]
+                            val label = BrowserRepository.permissionDisplayLabel(permKey)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("site_perm_row_$permKey"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                    Text(
+                                        text = when (saved) {
+                                            true -> "Always Allowed"
+                                            false -> "Always Blocked"
+                                            null -> "Ask every time"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = when (saved) {
+                                            true -> MaterialTheme.colorScheme.secondary
+                                            false -> MaterialTheme.colorScheme.error
+                                            null -> MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                    )
+                                }
+                                FilterChip(
+                                    selected = saved == true,
+                                    onClick = {
+                                        if (saved == true) onResetSitePermission(host, permKey)
+                                        else onSetSitePermission(host, permKey, true)
+                                    },
+                                    label = { Text("Allow", maxLines = 1) },
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("site_perm_allow_$permKey")
+                                )
+                                FilterChip(
+                                    selected = saved == false,
+                                    onClick = {
+                                        if (saved == false) onResetSitePermission(host, permKey)
+                                        else onSetSitePermission(host, permKey, false)
+                                    },
+                                    label = { Text("Block", maxLines = 1) },
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("site_perm_block_$permKey")
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!activeTab.isIncognito && !isOffline) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            onSaveOffline()
+                            onDismiss()
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("site_info_save_offline_button")
+                    ) {
+                        Icon(Icons.Outlined.DownloadForOffline, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Save Offline", maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = onMarkSignedIn,
+                        enabled = !isSignedInTracked,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("site_info_mark_signed_in_button")
+                    ) {
+                        Icon(Icons.Outlined.VerifiedUser, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (isSignedInTracked) "Signed-In" else "Pin Signed-In", maxLines = 1)
                     }
                 }
             }
@@ -1962,6 +2728,3 @@ fun SiteInfoSheet(
         }
     }
 }
-
-
-

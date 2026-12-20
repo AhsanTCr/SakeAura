@@ -142,6 +142,11 @@ object OfflineCrawlerHelpers {
         return false
     }
 
+    private val LOGOUT_INDICATOR_REGEX = Regex(
+        """\b(sign\s*out|log\s*out|logout|signout)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
     fun isLikelyLoginPage(
         requestedUrl: String,
         finalUrl: String,
@@ -162,7 +167,10 @@ object OfflineCrawlerHelpers {
             if (LOGIN_KEYWORD_REGEX.containsMatchIn(title)) {
                 return true
             }
-            if (html.length < 60_000 && LOGIN_KEYWORD_REGEX.containsMatchIn(html)) {
+            if (html.length < 60_000 &&
+                LOGIN_KEYWORD_REGEX.containsMatchIn(html) &&
+                !LOGOUT_INDICATOR_REGEX.containsMatchIn(html)
+            ) {
                 return true
             }
         }

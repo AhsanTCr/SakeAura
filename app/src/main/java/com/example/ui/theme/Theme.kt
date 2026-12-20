@@ -2,6 +2,7 @@ package com.example.ui.theme
 
 import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
@@ -9,44 +10,68 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import androidx.compose.foundation.shape.RoundedCornerShape
 
 private val DarkColorScheme = darkColorScheme(
-    primary = AuraSkyDark,
+    primary = CobaltDark,
     onPrimary = SlateBgDark,
-    secondary = AuraEmeraldDark,
+    primaryContainer = CobaltContainerDark,
+    onPrimaryContainer = CobaltInkDark,
+    secondary = EmeraldDark,
     onSecondary = SlateBgDark,
-    tertiary = AuraIndigo,
+    secondaryContainer = EmeraldContainerDark,
+    onSecondaryContainer = EmeraldInkDark,
+    tertiary = VaultVioletDark,
+    onTertiary = SlateBgDark,
+    tertiaryContainer = VaultVioletContainerDark,
+    onTertiaryContainer = Color(0xFFEDE9FE),
     background = SlateBgDark,
     onBackground = SlateInkDark,
     surface = SlateSurfaceDark,
     onSurface = SlateInkDark,
     surfaceVariant = SlateSurfaceVarDark,
     onSurfaceVariant = SlateInkMutedDark,
-    error = ShieldRedDark
+    outline = SlateOutlineDark,
+    outlineVariant = SlateOutlineDark.copy(alpha = 0.7f),
+    error = CrimsonAlertDark,
+    onError = SlateBgDark,
+    errorContainer = Color(0xFF450A0A),
+    onErrorContainer = Color(0xFFFECACA)
 )
 
 private val LightColorScheme = lightColorScheme(
-    primary = AuraSkyLight,
-    onPrimary = SlateSurfaceLight,
-    secondary = AuraEmeraldLight,
-    onSecondary = SlateSurfaceLight,
-    tertiary = AuraIndigo,
+    primary = CobaltLight,
+    onPrimary = Color.White,
+    primaryContainer = CobaltContainerLight,
+    onPrimaryContainer = CobaltInkLight,
+    secondary = EmeraldLight,
+    onSecondary = Color.White,
+    secondaryContainer = EmeraldContainerLight,
+    onSecondaryContainer = EmeraldInkLight,
+    tertiary = VaultVioletLight,
+    onTertiary = Color.White,
+    tertiaryContainer = VaultVioletContainerLight,
+    onTertiaryContainer = Color(0xFF2E1065),
     background = SlateBgLight,
     onBackground = SlateInkLight,
     surface = SlateSurfaceLight,
     onSurface = SlateInkLight,
     surfaceVariant = SlateSurfaceVarLight,
     onSurfaceVariant = SlateInkMutedLight,
-    error = ShieldRedLight
+    outline = SlateOutlineLight,
+    outlineVariant = SlateOutlineLight.copy(alpha = 0.85f),
+    error = CrimsonAlertLight,
+    onError = Color.White,
+    errorContainer = Color(0xFFFEE2E2),
+    onErrorContainer = Color(0xFF7F1D1D)
 )
 
 val SakeAuraShapes = Shapes(
-    small = RoundedCornerShape(12.dp),
-    medium = RoundedCornerShape(18.dp),
-    large = RoundedCornerShape(24.dp)
+    small = RoundedCornerShape(10.dp),
+    medium = RoundedCornerShape(14.dp),
+    large = RoundedCornerShape(20.dp)
 )
 
 @Composable

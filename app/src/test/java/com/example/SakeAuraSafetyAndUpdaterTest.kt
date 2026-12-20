@@ -7,13 +7,18 @@ import com.example.data.HistoryDateBucket
 import com.example.data.HistoryEntity
 import com.example.data.HistoryGroupingHelper
 import com.example.data.OfflineCrawlerHelpers
+import com.example.data.OfflineSiteManager
+import com.example.data.StorageUsageBreakdown
 import com.example.shield.BlockCategory
+import java.io.File
+import kotlin.io.path.createTempDirectory
 import com.example.shield.ProxyAndSafetyDetector
 import com.example.shield.SafeSearchEnforcer
 import com.example.shield.SearchEngine
 import com.example.updater.GitHubSelfUpdater
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -139,6 +144,14 @@ class SakeAuraSafetyAndUpdaterTest {
                 html = "<html><title>My Dashboard</title><body><h1>Welcome back, Alex</h1></body></html>"
             )
         )
+        // Signed-in account/settings page with change-password field and Sign out button must not false-positive
+        assertFalse(
+            OfflineCrawlerHelpers.isLikelyLoginPage(
+                requestedUrl = "https://portal.example.com/account",
+                finalUrl = "https://portal.example.com/account",
+                html = "<html><title>Account Settings</title><body><a href=\"/logout\">Sign out</a><input type=\"password\" name=\"new_pw\"><span>Switch login</span></body></html>"
+            )
+        )
     }
 
     @Test
@@ -246,5 +259,138 @@ class SakeAuraSafetyAndUpdaterTest {
         map = BrowserRepository.updateSiteZoomEntry(map, "example.com", 100)
         val roundTrip = BrowserRepository.parseSiteZoomMap(BrowserRepository.serializeSiteZoomMap(map))
         assertEquals(mapOf("docs.kotlinlang.org" to 80), roundTrip)
+    }
+
+    @Test
+    fun `enforces custom blocklist and allowlist rules while keeping core safety locked`() {
+        assertEquals("example.org", ProxyAndSafetyDetector.normalizeDomainRule("https://www.Example.org:8443/path"))
+        assertEquals("sub.work.dev", ProxyAndSafetyDetector.normalizeDomainRule("*.sub.work.dev"))
+        assertNull(ProxyAndSafetyDetector.normalizeDomainRule("not a domain"))
+
+        val blocked = ProxyAndSafetyDetector.evaluateUrl(
+            rawUrl = "https://cdn.distract.example/feed",
+            customBlocklist = setOf("distract.example")
+        )
+        assertTrue(blocked.isBlocked)
+        assertEquals(BlockCategory.CUSTOM_RULE, blocked.category)
+
+        // Allowlist trusts false-positive proxy hostname while DoH and strict nudify remain locked
+        assertTrue(ProxyAndSafetyDetector.evaluateUrl("https://my-dev-proxy.example.com/status").isBlocked)
+        val allowed = ProxyAndSafetyDetector.evaluateUrl(
+            rawUrl = "https://my-dev-proxy.example.com/status",
+            customAllowlist = setOf("my-dev-proxy.example.com")
+        )
+        assertFalse(allowed.isBlocked)
+
+        val dohStillBlocked = ProxyAndSafetyDetector.evaluateUrl(
+            rawUrl = "https://cloudflare-dns.com/dns-query",
+            customAllowlist = setOf("cloudflare-dns.com")
+        )
+        assertTrue(dohStillBlocked.isBlocked)
+        assertEquals(BlockCategory.DOH_BYPASS, dohStillBlocked.category)
+    }
+
+    @Test
+    fun `serializes and deduplicates signed-in sites and custom domain rules cleanly`() {
+        val rules = setOf("distract.example", "portal.work.org")
+        val parsedRules = BrowserRepository.parseDomainRulesJson(
+            BrowserRepository.serializeDomainRulesJson(rules)
+        )
+        assertEquals(rules, parsedRules)
+
+        var sites = BrowserRepository.upsertSignedInSite(
+            existing = emptyList(),
+            url = "https://www.portal.example.com/dashboard",
+            title = "Team Portal",
+            nowMillis = 1000L
+        )
+        sites = BrowserRepository.upsertSignedInSite(
+            existing = sites,
+            url = "https://docs.example.org/workspace",
+            title = "Workspace",
+            nowMillis = 2000L
+        )
+        sites = BrowserRepository.upsertSignedInSite(
+            existing = sites,
+            url = "https://portal.example.com/inbox",
+            title = "Portal Inbox",
+            nowMillis = 3000L
+        )
+        val roundTrip = BrowserRepository.parseSignedInSitesJson(
+            BrowserRepository.serializeSignedInSitesJson(sites)
+        )
+        assertEquals(2, roundTrip.size)
+        assertEquals("portal.example.com", roundTrip[0].host)
+        assertEquals("Portal Inbox", roundTrip[0].title)
+        assertEquals("docs.example.org", roundTrip[1].host)
+    }
+
+    @Test
+    fun `persists and extracts per-domain remembered site permissions cleanly`() {
+        val locKey = BrowserRepository.sitePermissionEntryKey("www.Maps.Example.com", BrowserRepository.PERM_GEOLOCATION)!!
+        val notifKey = BrowserRepository.sitePermissionEntryKey("maps.example.com", BrowserRepository.PERM_NOTIFICATIONS)!!
+        val otherKey = BrowserRepository.sitePermissionEntryKey("docs.example.org", BrowserRepository.PERM_PROTECTED_MEDIA)!!
+
+        var map = emptyMap<String, Boolean>()
+        map = BrowserRepository.updateSitePermissionEntry(map, locKey, true)
+        map = BrowserRepository.updateSitePermissionEntry(map, notifKey, false)
+        map = BrowserRepository.updateSitePermissionEntry(map, otherKey, true)
+
+        val roundTrip = BrowserRepository.parseSitePermissionsJson(
+            BrowserRepository.serializeSitePermissionsJson(map)
+        )
+        assertEquals(3, roundTrip.size)
+        val extracted = BrowserRepository.extractPermissionsForHost(roundTrip, "https://www.maps.example.com".substringAfter("://"))
+        assertEquals(
+            listOf(
+                BrowserRepository.PERM_GEOLOCATION to true,
+                BrowserRepository.PERM_NOTIFICATIONS to false
+            ),
+            extracted
+        )
+    }
+
+    @Test
+    fun `builds safesearch urls across all quick search switcher engines`() {
+        val q = "jetpack compose camera"
+        val google = SafeSearchEnforcer.buildOmniboxDestination(q, SearchEngine.GOOGLE)
+        val ddg = SafeSearchEnforcer.buildOmniboxDestination(q, SearchEngine.DUCKDUCKGO)
+        val brave = SafeSearchEnforcer.buildOmniboxDestination(q, SearchEngine.BRAVE)
+        val bing = SafeSearchEnforcer.buildOmniboxDestination(q, SearchEngine.BING)
+
+        assertTrue(google.contains("google.com/search") && google.contains("safe=active"))
+        assertTrue(ddg.contains("duckduckgo.com/") && ddg.contains("kp=1"))
+        assertTrue(brave.contains("search.brave.com/search") && brave.contains("safesearch=strict"))
+        assertTrue(bing.contains("bing.com/search") && bing.contains("adlt=strict"))
+    }
+
+    @Test
+    fun `computes recursive directory size and storage breakdown totals accurately`() {
+        val tempRoot = createTempDirectory("sakeaura_storage_test").toFile()
+        try {
+            val offlineDir = File(tempRoot, "offline").apply { mkdirs() }
+            val subDir = File(offlineDir, "site_a").apply { mkdirs() }
+            File(subDir, "index.html").writeBytes(ByteArray(2048))
+            File(subDir, "style.css").writeBytes(ByteArray(1024))
+
+            val cacheDir = File(tempRoot, "cache").apply { mkdirs() }
+            File(cacheDir, "chunk.bin").writeBytes(ByteArray(512))
+
+            val offlineSize = OfflineSiteManager.computeDirectorySize(offlineDir)
+            val cacheSize = OfflineSiteManager.computeDirectorySize(cacheDir)
+            assertEquals(3072L, offlineSize)
+            assertEquals(512L, cacheSize)
+
+            val summary = StorageUsageBreakdown(
+                offlineBundlesBytes = offlineSize,
+                webCacheBytes = cacheSize,
+                offlineSiteCount = 1
+            )
+            assertEquals(3584L, summary.totalBytes)
+            assertEquals("3 KB", OfflineSiteManager.formatBytes(summary.offlineBundlesBytes))
+            assertEquals("0 KB", OfflineSiteManager.formatBytes(summary.webCacheBytes))
+        } finally {
+            tempRoot.deleteRecursively()
+        }
     }
 }

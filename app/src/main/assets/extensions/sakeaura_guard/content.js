@@ -119,6 +119,19 @@
     } catch (e) {}
   }
 
+  const MAX_BYTES_CAPTURE = 12 * 1024 * 1024;
+
+  function arrayBufferToBase64(buffer) {
+    const bytes = new Uint8Array(buffer);
+    const chunkSize = 0x8000;
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      const sub = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+      binary += String.fromCharCode.apply(null, sub);
+    }
+    return btoa(binary);
+  }
+
   function setupCapturePort() {
     if (window !== window.top) return;
     if (!location.href || (!location.href.startsWith("http://") && !location.href.startsWith("https://") && !location.href.startsWith("file://"))) {
@@ -126,6 +139,38 @@
     }
     try {
       const capturePort = browser.runtime.connect({ name: "sakeaura_page_capture" });
+      let lastReportedUrl = location.href;
+      function notifyUrlUpdated() {
+        try {
+          const current = location.href || "";
+          if (current && current !== lastReportedUrl) {
+            lastReportedUrl = current;
+            capturePort.postMessage({ type: "PAGE_URL_UPDATED", url: current });
+          }
+        } catch (e) {}
+      }
+
+      try {
+        const origPush = history.pushState;
+        if (typeof origPush === "function") {
+          history.pushState = function () {
+            const ret = origPush.apply(this, arguments);
+            notifyUrlUpdated();
+            return ret;
+          };
+        }
+        const origReplace = history.replaceState;
+        if (typeof origReplace === "function") {
+          history.replaceState = function () {
+            const ret = origReplace.apply(this, arguments);
+            notifyUrlUpdated();
+            return ret;
+          };
+        }
+        window.addEventListener("popstate", notifyUrlUpdated);
+        window.addEventListener("hashchange", notifyUrlUpdated);
+      } catch (e) {}
+
       capturePort.onMessage.addListener(async (msg) => {
         if (!msg || !msg.type) return;
         if (msg.type === "SET_DARK_WEB_MODE") {
@@ -139,6 +184,7 @@
         if (!msg.requestId) return;
         if (msg.type === "CAPTURE_DOM") {
           try {
+            notifyUrlUpdated();
             const rawHtml = document.documentElement ? document.documentElement.outerHTML : "";
             const html = rawHtml.length > MAX_CAPTURE_CHARS ? rawHtml.slice(0, MAX_CAPTURE_CHARS) : rawHtml;
             capturePort.postMessage({
@@ -213,8 +259,111 @@
               html: ""
             });
           }
+        } else if (msg.type === "FETCH_BYTES" && msg.url) {
+          try {
+            const resp = await fetch(msg.url, {
+              method: "GET",
+              credentials: "include",
+              redirect: "follow"
+            });
+            const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+            if (!resp.ok) {
+              capturePort.postMessage({
+                type: "FETCH_BYTES_RESULT",
+                requestId: msg.requestId,
+                ok: false,
+                status: resp.status,
+                finalUrl: resp.url || msg.url,
+                contentType: contentType,
+                base64: ""
+              });
+              return;
+            }
+            const buf = await resp.arrayBuffer();
+            if (!buf || buf.byteLength === 0 || buf.byteLength > MAX_BYTES_CAPTURE) {
+              capturePort.postMessage({
+                type: "FETCH_BYTES_RESULT",
+                requestId: msg.requestId,
+                ok: false,
+                status: resp.status,
+                finalUrl: resp.url || msg.url,
+                contentType: contentType,
+                base64: ""
+              });
+              return;
+            }
+            capturePort.postMessage({
+              type: "FETCH_BYTES_RESULT",
+              requestId: msg.requestId,
+              ok: true,
+              status: resp.status,
+              finalUrl: resp.url || msg.url,
+              contentType: contentType,
+              base64: arrayBufferToBase64(buf)
+            });
+          } catch (err) {
+            capturePort.postMessage({
+              type: "FETCH_BYTES_RESULT",
+              requestId: msg.requestId,
+              ok: false,
+              status: 0,
+              finalUrl: msg.url,
+              contentType: "",
+              base64: ""
+            });
+          }
         }
       });
+
+      let lastSignedInReportOrigin = "";
+      function detectSignedInSession() {
+        try {
+          if (!location.href.startsWith("http://") && !location.href.startsWith("https://")) return;
+          const origin = location.origin || "";
+          if (!origin || lastSignedInReportOrigin === origin) return;
+          const host = (location.hostname || "").toLowerCase();
+          const path = (location.pathname || "").toLowerCase();
+          if ((host.endsWith("google.com") || host.endsWith("bing.com") || host.endsWith("duckduckgo.com")) &&
+              (path === "/search" || path === "/")) {
+            return;
+          }
+
+          const hasActorMeta = Boolean(
+            document.querySelector('meta[name="user-login"][content]:not([content=""]), meta[name="octolytics-actor-login"][content]:not([content=""]), meta[name="current-user"][content]:not([content=""])')
+          );
+
+          const actionNodes = document.querySelectorAll('a, button, [role="button"], [role="menuitem"]');
+          let hasExplicitLogout = false;
+          for (let i = 0; i < Math.min(actionNodes.length, 220); i++) {
+            const el = actionNodes[i];
+            const txt = ((el.innerText || el.textContent || "") + " " + (el.getAttribute("aria-label") || "") + " " + (el.getAttribute("title") || "")).toLowerCase();
+            const href = (el.getAttribute("href") || "").toLowerCase();
+            if (/(\bsign\s*out\b|\blog\s*out\b|\blogout\b|sign\s*out\s*of)/i.test(txt) ||
+                href.includes("/logout") || href.includes("/signout") || href.includes("action=logout") || href.includes("action=signout")) {
+              hasExplicitLogout = true;
+              break;
+            }
+          }
+
+          const hasPasswordField = Boolean(document.querySelector('input[type="password"]'));
+          const titleAndPath = ((document.title || "") + " " + path).toLowerCase();
+          const looksLikeLoginScreen = hasPasswordField && !hasExplicitLogout &&
+            /(\blogin\b|\bsign\s*in\b|\bsignin\b|\bauthenticate\b)/i.test(titleAndPath);
+
+          if ((hasExplicitLogout || hasActorMeta) && !looksLikeLoginScreen) {
+            lastSignedInReportOrigin = origin;
+            capturePort.postMessage({
+              type: "SIGNED_IN_SITE_DETECTED",
+              url: location.href,
+              title: (document.title || host).slice(0, 120)
+            });
+          }
+        } catch (e) {}
+      }
+
+      detectSignedInSession();
+      setTimeout(detectSignedInSession, 1100);
+      setTimeout(detectSignedInSession, 2800);
     } catch (e) {
       // Safe fallback when runtime port is unavailable
     }

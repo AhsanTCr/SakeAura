@@ -9,7 +9,8 @@ enum class BlockCategory(val label: String) {
     HIDDEN_PROXY("Hidden Proxy / Unblocker"),
     ADULT_CONTENT("Adult Content"),
     GAMBLING("Gambling"),
-    DOH_BYPASS("DNS-over-HTTPS Bypass")
+    DOH_BYPASS("DNS-over-HTTPS Bypass"),
+    CUSTOM_RULE("Custom Blocklist")
 }
 
 data class SafetyCheckResult(
@@ -19,6 +20,42 @@ data class SafetyCheckResult(
 )
 
 object ProxyAndSafetyDetector {
+
+    @Volatile
+    private var activeCustomAllowlist: Set<String> = emptySet()
+
+    @Volatile
+    private var activeCustomBlocklist: Set<String> = emptySet()
+
+    fun updateCustomRules(allowlist: Set<String>, blocklist: Set<String>) {
+        activeCustomAllowlist = allowlist.mapNotNull { normalizeDomainRule(it) }.toSet()
+        activeCustomBlocklist = blocklist.mapNotNull { normalizeDomainRule(it) }.toSet()
+    }
+
+    fun normalizeDomainRule(raw: String): String? {
+        val trimmed = raw.trim().lowercase(Locale.US)
+        if (trimmed.isBlank()) return null
+        val extractedHost = if (trimmed.contains("://")) {
+            runCatching { Uri.parse(trimmed).host }.getOrNull().orEmpty()
+        } else {
+            trimmed.substringBefore('/').substringBefore('?').substringBefore('#')
+        }
+        val cleaned = extractedHost
+            .substringBefore(':')
+            .removePrefix("*.")
+            .trim('.')
+            .removePrefix("www.")
+        if (cleaned.length !in 3..253 || !cleaned.contains('.')) return null
+        val valid = cleaned.all { it in 'a'..'z' || it in '0'..'9' || it == '.' || it == '-' }
+        if (!valid || cleaned.contains("..") || cleaned.startsWith('-') || cleaned.endsWith('-')) return null
+        return cleaned
+    }
+
+    fun hostMatchesRule(host: String, rules: Set<String>): Boolean {
+        if (host.isBlank() || rules.isEmpty()) return false
+        val clean = host.lowercase(Locale.US).removeSuffix(".").removePrefix("www.")
+        return rules.any { rule -> clean == rule || clean.endsWith(".$rule") }
+    }
 
     private val LEGACY_INFRA_ALLOWLIST = setOf(
         "envoyproxy.io", "haproxy.org", "nginx.org", "mitmproxy.org",
@@ -177,7 +214,9 @@ object ProxyAndSafetyDetector {
     fun evaluateUrl(
         rawUrl: String,
         extraBlockedDomains: Set<String> = emptySet(),
-        depth: Int = 0
+        depth: Int = 0,
+        customAllowlist: Set<String>? = null,
+        customBlocklist: Set<String>? = null
     ): SafetyCheckResult {
         if (depth > 3) return SafetyCheckResult(isBlocked = false)
         val trimmed = rawUrl.trim()
@@ -195,26 +234,44 @@ object ProxyAndSafetyDetector {
         val decoded = runCatching { Uri.decode(trimmed) }.getOrDefault(trimmed).lowercase(Locale.US)
         val scrubbedForSafeWords = SAFE_WORD_EXCLUSIONS.fold(decoded) { acc, safe -> acc.replace(safe, " ") }
 
-        // 1. DNS-over-HTTPS evasion check
+        val effectiveAllowlist = customAllowlist ?: activeCustomAllowlist
+        val effectiveBlocklist = customBlocklist ?: activeCustomBlocklist
+
+        // 1. DNS-over-HTTPS evasion check (always enforced)
         if (DOH_ENDPOINTS.any { host == it || host.endsWith(".$it") } ||
             decoded.contains("/dns-query")
         ) {
             return SafetyCheckResult(true, BlockCategory.DOH_BYPASS, host.ifBlank { "/dns-query" })
         }
 
-        // 2. Proxy path signatures & Ultraviolet XOR tokens
+        // 2. Strict nudify / undress / explicit path & search query enforcement (always locked)
+        if (STRICT_URL_AND_QUERY_REGEX.containsMatchIn(scrubbedForSafeWords)) {
+            return SafetyCheckResult(true, BlockCategory.ADULT_CONTENT, host.ifBlank { "restricted-query" })
+        }
+
+        // 3. User-configured custom blocklist domains
+        if (hostMatchesRule(host, effectiveBlocklist)) {
+            return SafetyCheckResult(true, BlockCategory.CUSTOM_RULE, host.removePrefix("www."))
+        }
+
+        // 4. User-configured custom allowlist bypasses proxy/keyword false positives
+        if (hostMatchesRule(host, effectiveAllowlist)) {
+            return SafetyCheckResult(isBlocked = false)
+        }
+
+        // 5. Proxy path signatures & Ultraviolet XOR tokens
         if (PROXY_PATH_SIGNATURES.any { decoded.contains(it) } ||
             decoded.contains("hvtrs8:") || decoded.contains("hvtrs8/")
         ) {
             return SafetyCheckResult(true, BlockCategory.HIDDEN_PROXY, "Proxy service path")
         }
 
-        // 3. Proxy host & bare-root / disposable TLD rules
+        // 6. Proxy host & bare-root / disposable TLD rules
         if (hostLooksLikeProxy(host)) {
             return SafetyCheckResult(true, BlockCategory.HIDDEN_PROXY, host)
         }
 
-        // 4. Forwarding query params & Base64 / XOR unwrapped targets
+        // 7. Forwarding query params & Base64 / XOR unwrapped targets
         val query = uri.encodedQuery.orEmpty().lowercase(Locale.US)
         if (query.contains("__cpo=") || query.contains("cdurl=") || query.contains("proxy_url=")) {
             return SafetyCheckResult(true, BlockCategory.HIDDEN_PROXY, "Proxy forwarder parameter")
@@ -226,7 +283,13 @@ object ProxyAndSafetyDetector {
                 ?: tryDecodeBase64Url(param)
                 ?: param.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
             if (unwrapped != null) {
-                val nested = evaluateUrl(unwrapped, extraBlockedDomains, depth + 1)
+                val nested = evaluateUrl(
+                    rawUrl = unwrapped,
+                    extraBlockedDomains = extraBlockedDomains,
+                    depth = depth + 1,
+                    customAllowlist = effectiveAllowlist,
+                    customBlocklist = effectiveBlocklist
+                )
                 if (nested.isBlocked) return nested
                 if (key in listOf("u", "url", "cdurl", "proxy_url") &&
                     (param.startsWith("aHR0c") || param.startsWith("hvtrs"))
@@ -244,22 +307,23 @@ object ProxyAndSafetyDetector {
             }
             val b64Decoded = tryDecodeBase64Url(seg)
             if (b64Decoded != null) {
-                val nested = evaluateUrl(b64Decoded, extraBlockedDomains, depth + 1)
+                val nested = evaluateUrl(
+                    rawUrl = b64Decoded,
+                    extraBlockedDomains = extraBlockedDomains,
+                    depth = depth + 1,
+                    customAllowlist = effectiveAllowlist,
+                    customBlocklist = effectiveBlocklist
+                )
                 if (nested.isBlocked) return nested
             }
         }
 
-        // 5. Companion / policy blocklist domains
+        // 8. Companion / policy blocklist domains
         if (host.isNotBlank() && extraBlockedDomains.any { host == it || host.endsWith(".$it") }) {
             return SafetyCheckResult(true, BlockCategory.ADULT_CONTENT, host)
         }
 
-        // 6. Strict nudify / undress / explicit path & search query enforcement (even on search engines & app mirrors)
-        if (STRICT_URL_AND_QUERY_REGEX.containsMatchIn(scrubbedForSafeWords)) {
-            return SafetyCheckResult(true, BlockCategory.ADULT_CONTENT, host.ifBlank { "restricted-query" })
-        }
-
-        // 7. Adult, nudify & gambling host enforcement (Regular + Incognito identically)
+        // 9. Adult, nudify & gambling host enforcement (Regular + Incognito identically)
         if (host.isNotBlank() && !isTrustedSearchEngine(host)) {
             val hostScrubbed = SAFE_WORD_EXCLUSIONS.fold(host) { acc, safe -> acc.replace(safe, " ") }
             val matchedAdult = ADULT_HOST_KEYWORDS.firstOrNull { kw ->

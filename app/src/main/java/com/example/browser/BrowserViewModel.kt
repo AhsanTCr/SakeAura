@@ -24,6 +24,7 @@ import com.example.data.OfflineSiteManager
 import com.example.data.ReaderTheme
 import com.example.data.SavedOfflinePage
 import com.example.data.SpeedProfile
+import com.example.data.StorageUsageBreakdown
 import com.example.data.TabsFilter
 import com.example.engine.GeckoEngineProvider
 import com.example.shield.BlockCategory
@@ -89,7 +90,9 @@ data class PendingAndroidPermissionRequest(
 
 data class PendingContentPermissionRequest(
     val host: String,
+    val permKey: String,
     val permissionTypeLabel: String,
+    val isIncognito: Boolean,
     val result: GeckoResult<Int>
 )
 
@@ -143,7 +146,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     private val appContext = application.applicationContext
     private val repository = BrowserRepository(appContext)
-    private val downloader = BrowserDownloader(appContext, repository, viewModelScope)
+    private val downloader = BrowserDownloader(
+        context = appContext,
+        repository = repository,
+        scope = viewModelScope,
+        authedFetcher = { url -> GeckoEngineProvider.fetchSameOriginBytesWithSession(url) }
+    )
     private val offlineManager = OfflineSiteManager(appContext, repository)
     private val accountAuthManager = AccountAuthManager(appContext)
     private val cloudSyncRepository = CloudSyncRepository(appContext)
@@ -205,6 +213,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val _isIncognitoUnlocked = MutableStateFlow(false)
     val isIncognitoUnlocked: StateFlow<Boolean> = _isIncognitoUnlocked.asStateFlow()
 
+    private val _storageBreakdown = MutableStateFlow(StorageUsageBreakdown())
+    val storageBreakdown: StateFlow<StorageUsageBreakdown> = _storageBreakdown.asStateFlow()
+
     @Volatile
     var hasLoadedPreferences: Boolean = false
         private set
@@ -219,6 +230,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     viewModelScope.launch { repository.incrementBlockedTrackerCount(event.count) }
                     return@setGuardEventListener
                 }
+                "SIGNED_IN_SITE_DETECTED" -> {
+                    val matchedTab = _uiState.value.tabs.firstOrNull {
+                        !it.isSpeedDial && !it.isFastCacheActive && it.url.equals(event.url, ignoreCase = true)
+                    } ?: _uiState.value.activeTab
+                    if (matchedTab != null && !matchedTab.isIncognito && !matchedTab.isFastCacheActive &&
+                        (event.url.startsWith("http://", true) || event.url.startsWith("https://", true))
+                    ) {
+                        val titleHint = event.reason.ifBlank { matchedTab.title }
+                        viewModelScope.launch {
+                            repository.recordSignedInSite(event.url, titleHint)
+                        }
+                    }
+                    return@setGuardEventListener
+                }
                 "PROXY_DOM_DETECTED", "PROXY_REQUEST_BLOCKED" -> {
                     val currentTab = _uiState.value.activeTab ?: return@setGuardEventListener
                     closeProxyTabSilently(currentTab.id, BlockCategory.HIDDEN_PROXY)
@@ -226,6 +251,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 "ADULT_DOM_DETECTED", "ADULT_REQUEST_BLOCKED" -> {
                     val currentTab = _uiState.value.activeTab ?: return@setGuardEventListener
                     closeProxyTabSilently(currentTab.id, BlockCategory.ADULT_CONTENT)
+                }
+                "CUSTOM_RULE_BLOCKED" -> {
+                    val currentTab = _uiState.value.activeTab ?: return@setGuardEventListener
+                    closeProxyTabSilently(currentTab.id, BlockCategory.CUSTOM_RULE)
                 }
             }
         }
@@ -237,6 +266,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             hasLoadedPreferences = true
             GeckoEngineProvider.updateTrackerBlocking(prefs.speedProfile != SpeedProfile.FULL)
             GeckoEngineProvider.updateSiteZooms(prefs.siteTextZoomMap)
+            ProxyAndSafetyDetector.updateCustomRules(prefs.customAllowlistDomains, prefs.customBlocklistDomains)
+            GeckoEngineProvider.updateCustomDomainRules(prefs.customAllowlistDomains, prefs.customBlocklistDomains)
             delay(1200L)
             val (status, domains) = SheildlenzPolicyBridge.fetchSyncedDomainsIfTrusted(appContext)
             syncedCompanionDomains = domains
@@ -244,6 +275,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             if (prefs.autoCheckUpdates) {
                 delay(3500L)
                 GitHubSelfUpdater.checkForUpdate(silentIfUpToDate = true)
+            }
+        }
+
+        viewModelScope.launch {
+            repository.preferences.collect { prefs ->
+                ProxyAndSafetyDetector.updateCustomRules(prefs.customAllowlistDomains, prefs.customBlocklistDomains)
+                GeckoEngineProvider.updateCustomDomainRules(prefs.customAllowlistDomains, prefs.customBlocklistDomains)
+            }
+        }
+
+        viewModelScope.launch {
+            repository.offlineSites.collect { sites ->
+                val savedCount = sites.count { it.localHtmlPath.isNotBlank() && it.sizeBytes > 0L }
+                _storageBreakdown.value = offlineManager.computeStorageBreakdown(savedCount)
             }
         }
 
@@ -485,11 +530,32 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun submitOmnibox(rawInput: String) {
+        submitOmniboxWithEngine(rawInput, preferences.value.searchEngine)
+    }
+
+    fun submitOmniboxWithEngine(rawInput: String, engine: SearchEngine) {
         val active = _uiState.value.activeTab ?: return
         val destination = SafeSearchEnforcer.buildOmniboxDestination(
             rawInput = rawInput,
+            engine = engine
+        )
+        loadUrlInTab(active.id, destination)
+    }
+
+    fun openQrPayload(rawPayload: String) {
+        val clean = rawPayload.trim()
+        if (clean.isBlank()) return
+        val active = _uiState.value.activeTab ?: return
+        val destination = SafeSearchEnforcer.buildOmniboxDestination(
+            rawInput = clean,
             engine = preferences.value.searchEngine
         )
+        val check = ProxyAndSafetyDetector.evaluateUrl(destination, syncedCompanionDomains)
+        if (check.isBlocked) {
+            _toastEvents.tryEmit("Blocked unsafe QR destination")
+            return
+        }
+        _uiState.update { it.copy(isOmniboxFocused = false) }
         loadUrlInTab(active.id, destination)
     }
 
@@ -524,7 +590,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 desktopMode = active.isDesktopMode,
                 pinOffline = true,
                 extraBlockedDomains = syncedCompanionDomains,
-                includeFullAssets = preferences.value.offlineFullBundle
+                includeFullAssets = preferences.value.offlineFullBundle,
+                authedFetcher = { url -> GeckoEngineProvider.fetchSameOriginHtmlWithSession(url) },
+                authedAssetFetcher = { url -> GeckoEngineProvider.fetchSameOriginBytesWithSession(url) }
             )
             res.onSuccess { outcome ->
                 val session = ensureSession(active)
@@ -601,6 +669,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     includeFullAssets = preferences.value.offlineFullBundle,
                     liveInitialCapture = liveCapture,
                     authedFetcher = { url -> GeckoEngineProvider.fetchSameOriginHtmlWithSession(url) },
+                    authedAssetFetcher = { url -> GeckoEngineProvider.fetchSameOriginBytesWithSession(url) },
                     onProgress = { snap ->
                         _offlineBundleProgress.value = OfflineBundleProgress(
                             isRunning = true,
@@ -638,6 +707,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         assetsDone = outcome.bundledAssetCount,
                         totalBytes = outcome.entity.sizeBytes
                     )
+                    if (outcome.isAuthenticatedSnapshot) {
+                        repository.recordSignedInSite(outcome.entity.normalizedUrl, outcome.entity.title)
+                    }
                     _toastEvents.tryEmit(summary)
                 }.onFailure { err ->
                     updateTab(active.id) { it.copy(isSyncingOffline = false) }
@@ -957,6 +1029,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 extraBlockedDomains = syncedCompanionDomains,
                 includeFullAssets = preferences.value.offlineFullBundle,
                 authedFetcher = { url -> GeckoEngineProvider.fetchSameOriginHtmlWithSession(url) },
+                authedAssetFetcher = { url -> GeckoEngineProvider.fetchSameOriginBytesWithSession(url) },
                 onSiteProgress = { idx, total, site, snap ->
                     val overallPct = (((idx * 100) + snap.percent) / total.coerceAtLeast(1)).coerceIn(5, 99)
                     _offlineBundleProgress.value = OfflineBundleProgress(
@@ -1046,6 +1119,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 includeFullAssets = fullBundle,
                 liveInitialCapture = liveCapture,
                 authedFetcher = { url -> GeckoEngineProvider.fetchSameOriginHtmlWithSession(url) },
+                authedAssetFetcher = { url -> GeckoEngineProvider.fetchSameOriginBytesWithSession(url) },
                 onProgress = { snap ->
                     _offlineBundleProgress.value = OfflineBundleProgress(
                         isRunning = true,
@@ -1063,6 +1137,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 val sizeLabel = OfflineSiteManager.formatBytes(outcome.entity.sizeBytes)
                 val authSuffix = if (outcome.isAuthenticatedSnapshot) " • signed-in" else ""
                 val summary = "Ready offline: ${outcome.entity.title} (${outcome.pageCount} page(s), ${outcome.bundledAssetCount} assets, $sizeLabel$authSuffix)"
+                if (outcome.isAuthenticatedSnapshot) {
+                    repository.recordSignedInSite(outcome.entity.normalizedUrl, outcome.entity.title)
+                }
                 _offlineBundleProgress.value = OfflineBundleProgress(
                     isRunning = false,
                     percent = 100,
@@ -1121,6 +1198,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     extraBlockedDomains = syncedCompanionDomains,
                     includeFullAssets = fullBundle,
                     authedFetcher = { reqUrl -> GeckoEngineProvider.fetchSameOriginHtmlWithSession(reqUrl) },
+                    authedAssetFetcher = { reqUrl -> GeckoEngineProvider.fetchSameOriginBytesWithSession(reqUrl) },
                     onProgress = { snap ->
                         val overallPct = (((index * 100) + snap.percent) / targets.size).coerceIn(5, 99)
                         _offlineBundleProgress.value = OfflineBundleProgress(
@@ -1151,6 +1229,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun clearAllOfflineCache() {
         viewModelScope.launch {
             val freed = offlineManager.clearAllOfflineSites()
+            refreshStorageBreakdown()
             val kb = freed / 1024L
             val msg = "Cleared offline cache (${kb} KB freed)"
             _offlineBundleProgress.value = OfflineBundleProgress(
@@ -1162,9 +1241,38 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun refreshStorageBreakdown() {
+        viewModelScope.launch {
+            val savedCount = offlineSites.value.count { it.localHtmlPath.isNotBlank() && it.sizeBytes > 0L }
+            _storageBreakdown.value = offlineManager.computeStorageBreakdown(savedCount)
+        }
+    }
+
+    fun clearWebCacheOnly() {
+        viewModelScope.launch {
+            val freedDirs = offlineManager.clearWebCacheDirectories()
+            runCatching {
+                runtime.storageController.clearData(StorageController.ClearFlags.ALL_CACHES).accept(
+                    {
+                        refreshStorageBreakdown()
+                        _toastEvents.tryEmit("Cleared web cache (${OfflineSiteManager.formatBytes(freedDirs)} freed)")
+                    },
+                    {
+                        refreshStorageBreakdown()
+                        _toastEvents.tryEmit("Cleared app cache (${OfflineSiteManager.formatBytes(freedDirs)})")
+                    }
+                )
+            }.onFailure {
+                refreshStorageBreakdown()
+                _toastEvents.tryEmit("Cleared web cache")
+            }
+        }
+    }
+
     fun deleteOfflineSite(site: OfflineSiteEntity) {
         viewModelScope.launch {
             offlineManager.deleteOfflineSite(site)
+            refreshStorageBreakdown()
             if (accountState.value.user != null) {
                 cloudSyncRepository.deleteSyncedOfflineSite(site.normalizedUrl)
             }
@@ -1746,6 +1854,77 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         GeckoEngineProvider.applyActivePageZoom(clamped)
     }
 
+    fun addCustomBlocklistDomain(raw: String) {
+        viewModelScope.launch {
+            val normalized = repository.addCustomBlocklistDomain(raw)
+            if (normalized == null) {
+                _toastEvents.tryEmit("Enter a valid domain like example.com")
+                return@launch
+            }
+            _toastEvents.tryEmit("Blocked $normalized")
+            val active = _uiState.value.activeTab
+            if (active != null && !active.isSpeedDial && active.url.isNotBlank()) {
+                val activeHost = runCatching { Uri.parse(active.url).host }.getOrNull().orEmpty()
+                if (ProxyAndSafetyDetector.hostMatchesRule(activeHost, setOf(normalized))) {
+                    closeProxyTabSilently(active.id, BlockCategory.CUSTOM_RULE)
+                }
+            }
+        }
+    }
+
+    fun removeCustomBlocklistDomain(domain: String) {
+        viewModelScope.launch {
+            repository.removeCustomBlocklistDomain(domain)
+            _toastEvents.tryEmit("Removed $domain from blocklist")
+        }
+    }
+
+    fun addCustomAllowlistDomain(raw: String) {
+        viewModelScope.launch {
+            val normalized = repository.addCustomAllowlistDomain(raw)
+            if (normalized == null) {
+                _toastEvents.tryEmit("Enter a valid domain like example.com")
+            } else {
+                _toastEvents.tryEmit("Allowlisted $normalized")
+            }
+        }
+    }
+
+    fun removeCustomAllowlistDomain(domain: String) {
+        viewModelScope.launch {
+            repository.removeCustomAllowlistDomain(domain)
+            _toastEvents.tryEmit("Removed $domain from allowlist")
+        }
+    }
+
+    fun markActiveSiteAsSignedIn() {
+        val active = _uiState.value.activeTab ?: return
+        if (active.isSpeedDial || active.isIncognito || active.url.isBlank()) return
+        viewModelScope.launch {
+            repository.recordSignedInSite(active.url, active.title)
+            _toastEvents.tryEmit("Added to Signed-In Sites")
+        }
+    }
+
+    fun removeSignedInSite(host: String) {
+        viewModelScope.launch {
+            repository.removeSignedInSite(host)
+        }
+    }
+
+    fun saveSignedInSiteOffline(url: String) {
+        val active = _uiState.value.activeTab
+        val activeHost = active?.let { runCatching { Uri.parse(it.url).host }.getOrNull()?.lowercase()?.removePrefix("www.") }
+        val targetHost = runCatching { Uri.parse(url).host }.getOrNull()?.lowercase()?.removePrefix("www.")
+        if (active != null && !active.isSpeedDial && !active.isFastCacheActive &&
+            !activeHost.isNullOrBlank() && activeHost == targetHost
+        ) {
+            downloadOrSyncActiveSite()
+        } else {
+            downloadFullPageFromSettings(url)
+        }
+    }
+
     fun saveActivePageAsPdf() {
         val active = _uiState.value.activeTab ?: return
         if (active.isSpeedDial || active.url.isBlank()) {
@@ -1830,15 +2009,23 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun clearBrowsingData() {
         viewModelScope.launch {
             repository.clearHistory()
+            offlineManager.clearWebCacheDirectories()
             runCatching {
                 val flags = StorageController.ClearFlags.COOKIES or
                     StorageController.ClearFlags.ALL_CACHES or
                     StorageController.ClearFlags.DOM_STORAGES
                 runtime.storageController.clearData(flags).accept(
-                    { _toastEvents.tryEmit("Cleared history, cache & cookies") },
-                    { _toastEvents.tryEmit("History cleared (cache reset skipped)") }
+                    {
+                        refreshStorageBreakdown()
+                        _toastEvents.tryEmit("Cleared history, cache & cookies")
+                    },
+                    {
+                        refreshStorageBreakdown()
+                        _toastEvents.tryEmit("History cleared (cache reset skipped)")
+                    }
                 )
             }.onFailure {
+                refreshStorageBreakdown()
                 _toastEvents.tryEmit("Browsing history cleared")
             }
         }
@@ -1892,13 +2079,35 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (granted) pending.callback.grant() else pending.callback.reject()
     }
 
-    fun onContentPermissionDecision(allow: Boolean) {
+    fun onContentPermissionDecision(allow: Boolean, rememberChoice: Boolean = false) {
         val pending = _contentPermissionRequest.value ?: return
         _contentPermissionRequest.value = null
         pending.result.complete(
             if (allow) GeckoSession.PermissionDelegate.ContentPermission.VALUE_ALLOW
             else GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY
         )
+        if (rememberChoice && !pending.isIncognito && pending.host.isNotBlank()) {
+            viewModelScope.launch {
+                repository.setSitePermission(pending.host, pending.permKey, allow)
+            }
+        }
+    }
+
+    fun setRememberedSitePermission(host: String, permKey: String, allow: Boolean) {
+        viewModelScope.launch {
+            repository.setSitePermission(host, permKey, allow)
+            val label = BrowserRepository.permissionDisplayLabel(permKey)
+            val action = if (allow) "Allowed" else "Blocked"
+            _toastEvents.tryEmit("$action $label for $host")
+        }
+    }
+
+    fun clearRememberedSitePermission(host: String, permKey: String) {
+        viewModelScope.launch {
+            repository.removeSitePermission(host, permKey)
+            val label = BrowserRepository.permissionDisplayLabel(permKey)
+            _toastEvents.tryEmit("Reset $label permission for $host")
+        }
     }
 
     fun handleIncomingViewIntent(url: String?) {
@@ -1935,6 +2144,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             BlockCategory.HIDDEN_PROXY -> "Hidden proxy blocked & tab closed"
             BlockCategory.DOH_BYPASS -> "DNS bypass blocked & tab closed"
             BlockCategory.ADULT_CONTENT, BlockCategory.GAMBLING -> "Restricted site blocked & tab closed"
+            BlockCategory.CUSTOM_RULE -> "Custom blocklist domain blocked & tab closed"
         }
         _toastEvents.tryEmit(notice)
     }
@@ -2057,7 +2267,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                             desktopMode = latest.isDesktopMode,
                             extraBlockedDomains = syncedCompanionDomains,
                             autoCacheEnabled = preferences.value.autoCacheRepeatVisits,
-                            includeFullAssets = preferences.value.offlineFullBundle
+                            includeFullAssets = preferences.value.offlineFullBundle,
+                            authedFetcher = { reqUrl -> GeckoEngineProvider.fetchSameOriginHtmlWithSession(reqUrl) },
+                            authedAssetFetcher = { reqUrl -> GeckoEngineProvider.fetchSameOriginBytesWithSession(reqUrl) }
                         )
                         if (synced != null) {
                             updateTab(tab.id) { it.copy(lastSyncedAt = synced.entity.lastSyncedAt) }
@@ -2174,13 +2386,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 perm: GeckoSession.PermissionDelegate.ContentPermission
             ): GeckoResult<Int> {
                 val result = GeckoResult<Int>()
-                val label = when (perm.permission) {
-                    GeckoSession.PermissionDelegate.PERMISSION_GEOLOCATION -> "Location"
-                    GeckoSession.PermissionDelegate.PERMISSION_MEDIA_KEY_SYSTEM_ACCESS -> "Protected Media Playback"
-                    GeckoSession.PermissionDelegate.PERMISSION_DESKTOP_NOTIFICATION -> "Notifications"
-                    GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_AUDIBLE -> "Audible Autoplay"
-                    else -> "Site Permission"
-                }
                 if (perm.permission == GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_AUDIBLE ||
                     perm.permission == GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_INAUDIBLE
                 ) {
@@ -2192,10 +2397,34 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     )
                     return result
                 }
-                val host = runCatching { android.net.Uri.parse(perm.uri).host }.getOrNull() ?: perm.uri
+                val (permKey, label) = when (perm.permission) {
+                    GeckoSession.PermissionDelegate.PERMISSION_GEOLOCATION ->
+                        BrowserRepository.PERM_GEOLOCATION to "Location"
+                    GeckoSession.PermissionDelegate.PERMISSION_MEDIA_KEY_SYSTEM_ACCESS ->
+                        BrowserRepository.PERM_PROTECTED_MEDIA to "Protected Media Playback"
+                    GeckoSession.PermissionDelegate.PERMISSION_DESKTOP_NOTIFICATION ->
+                        BrowserRepository.PERM_NOTIFICATIONS to "Notifications"
+                    GeckoSession.PermissionDelegate.PERMISSION_XR ->
+                        "xr" to "XR / VR Device"
+                    else ->
+                        "perm_${perm.permission}" to "Site Permission"
+                }
+                val rawHost = runCatching { Uri.parse(perm.uri).host }.getOrNull().orEmpty().ifBlank { perm.uri.orEmpty() }
+                val cleanHost = BrowserRepository.normalizeZoomHost(rawHost).ifBlank { rawHost }
+                val entryKey = BrowserRepository.sitePermissionEntryKey(cleanHost, permKey)
+                val savedChoice = if (entryKey != null) preferences.value.sitePermissions[entryKey] else null
+                if (savedChoice != null) {
+                    result.complete(
+                        if (savedChoice) GeckoSession.PermissionDelegate.ContentPermission.VALUE_ALLOW
+                        else GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY
+                    )
+                    return result
+                }
                 _contentPermissionRequest.value = PendingContentPermissionRequest(
-                    host = host,
+                    host = cleanHost,
+                    permKey = permKey,
                     permissionTypeLabel = label,
+                    isIncognito = tab.isIncognito,
                     result = result
                 )
                 return result

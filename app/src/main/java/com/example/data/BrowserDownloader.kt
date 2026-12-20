@@ -14,6 +14,7 @@ import android.util.Base64
 import android.webkit.MimeTypeMap
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import com.example.engine.AuthedBytesFetchResult
 import com.example.shield.ProxyAndSafetyDetector
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -38,7 +39,8 @@ import kotlin.coroutines.coroutineContext
 class BrowserDownloader(
     private val context: Context,
     private val repository: BrowserRepository,
-    private val scope: CoroutineScope
+    private val scope: CoroutineScope,
+    private val authedFetcher: (suspend (String) -> AuthedBytesFetchResult?)? = null
 ) {
     private val client = OkHttpClient.Builder()
         .connectTimeout(25, TimeUnit.SECONDS)
@@ -253,21 +255,60 @@ class BrowserDownloader(
                 }
 
                 if (!succeeded && !cancelledIds.contains(recordId) &&
-                    (url.startsWith("http://", true) || url.startsWith("https://", true))
+                    (url.startsWith("http://", true) ||
+                        url.startsWith("https://", true) ||
+                        url.startsWith("blob:http", true))
                 ) {
-                    val httpResult = runCatching {
-                        downloadViaOkHttp(
-                            url = url,
-                            target = target,
-                            recordId = recordId,
-                            pageReferer = pageReferer,
-                            fallbackMimeType = contentType
-                        )
+                    var blockedByAuth = false
+                    val fetcher = authedFetcher
+                    if (fetcher != null) {
+                        val authed = runCatching { fetcher.invoke(url) }.getOrNull()
+                        if (authed != null) {
+                            if (authed.ok && authed.bytes.isNotEmpty()) {
+                                val resolvedMime = authed.contentType
+                                    .substringBefore(';')
+                                    .trim()
+                                    .ifBlank { contentType }
+                                val authedResult = runCatching {
+                                    copyStreamToTarget(
+                                        input = ByteArrayInputStream(authed.bytes),
+                                        target = target,
+                                        recordId = recordId,
+                                        totalBytes = authed.bytes.size.toLong(),
+                                        mimeType = resolvedMime
+                                    )
+                                }
+                                if (authedResult.exceptionOrNull() is CancellationException) {
+                                    throw authedResult.exceptionOrNull()!!
+                                }
+                                succeeded = authedResult.isSuccess
+                                if (!succeeded) {
+                                    errorMsg = authedResult.exceptionOrNull()?.message ?: errorMsg
+                                }
+                            } else if (authed.status == 401 || authed.status == 403) {
+                                blockedByAuth = true
+                                errorMsg = "HTTP ${authed.status} (sign-in required)"
+                            }
+                        }
                     }
-                    if (httpResult.exceptionOrNull() is CancellationException) throw httpResult.exceptionOrNull()!!
-                    succeeded = httpResult.isSuccess
-                    if (!succeeded) {
-                        errorMsg = httpResult.exceptionOrNull()?.message ?: errorMsg
+
+                    if (!succeeded && !blockedByAuth && !cancelledIds.contains(recordId) &&
+                        (url.startsWith("http://", true) || url.startsWith("https://", true))
+                    ) {
+                        val httpResult = runCatching {
+                            downloadViaOkHttp(
+                                url = url,
+                                target = target,
+                                recordId = recordId,
+                                pageReferer = pageReferer,
+                                fallbackMimeType = contentType
+                            )
+                        }
+                        if (httpResult.exceptionOrNull() is CancellationException) throw httpResult.exceptionOrNull()!!
+                        succeeded = httpResult.isSuccess
+                        if (!succeeded) {
+                            errorMsg = httpResult.exceptionOrNull()?.message ?: errorMsg
+                        }
                     }
                 }
             }

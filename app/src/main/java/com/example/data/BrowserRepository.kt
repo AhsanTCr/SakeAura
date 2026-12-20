@@ -8,9 +8,12 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.room.Room
+import android.net.Uri
+import com.example.shield.ProxyAndSafetyDetector
 import com.example.shield.SearchEngine
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 
@@ -78,6 +81,13 @@ fun readBootLockIncognito(context: Context): Boolean {
     return sp.getBoolean(KEY_BOOT_LOCK_INCOGNITO, false)
 }
 
+data class SignedInSiteRecord(
+    val host: String,
+    val url: String,
+    val title: String,
+    val lastDetectedAt: Long
+)
+
 data class BrowserPreferences(
     val searchEngine: SearchEngine = SearchEngine.GOOGLE,
     val desktopModeByDefault: Boolean = false,
@@ -92,6 +102,10 @@ data class BrowserPreferences(
     val darkWebPages: Boolean = false,
     val lockIncognitoTabs: Boolean = false,
     val siteTextZoomMap: Map<String, Int> = emptyMap(),
+    val sitePermissions: Map<String, Boolean> = emptyMap(),
+    val customAllowlistDomains: Set<String> = emptySet(),
+    val customBlocklistDomains: Set<String> = emptySet(),
+    val signedInSites: List<SignedInSiteRecord> = emptyList(),
     val readerFontScale: Float = 1.0f,
     val readerTheme: ReaderTheme = ReaderTheme.AUTO,
     val blockedThreatCount: Int = 0,
@@ -126,6 +140,10 @@ class BrowserRepository(private val context: Context) {
         val DARK_WEB_PAGES = booleanPreferencesKey("dark_web_pages")
         val LOCK_INCOGNITO_TABS = booleanPreferencesKey("lock_incognito_tabs")
         val SITE_TEXT_ZOOM_JSON = stringPreferencesKey("site_text_zoom_json")
+        val SITE_PERMISSIONS_JSON = stringPreferencesKey("site_permissions_json")
+        val CUSTOM_ALLOWLIST_JSON = stringPreferencesKey("custom_allowlist_json")
+        val CUSTOM_BLOCKLIST_JSON = stringPreferencesKey("custom_blocklist_json")
+        val SIGNED_IN_SITES_JSON = stringPreferencesKey("signed_in_sites_json")
         val READER_FONT_SCALE = floatPreferencesKey("reader_font_scale")
         val READER_THEME = stringPreferencesKey("reader_theme")
         val BLOCKED_COUNT = intPreferencesKey("blocked_threat_count")
@@ -146,6 +164,10 @@ class BrowserRepository(private val context: Context) {
         val readerTheme = runCatching { ReaderTheme.valueOf(readerThemeName) }.getOrDefault(ReaderTheme.AUTO)
         val readerFontScale = (prefs[Keys.READER_FONT_SCALE] ?: 1.0f).coerceIn(0.85f, 1.6f)
         val siteZoomMap = parseSiteZoomMap(prefs[Keys.SITE_TEXT_ZOOM_JSON])
+        val sitePermissions = parseSitePermissionsJson(prefs[Keys.SITE_PERMISSIONS_JSON])
+        val allowlist = parseDomainRulesJson(prefs[Keys.CUSTOM_ALLOWLIST_JSON])
+        val blocklist = parseDomainRulesJson(prefs[Keys.CUSTOM_BLOCKLIST_JSON])
+        val signedInSites = parseSignedInSitesJson(prefs[Keys.SIGNED_IN_SITES_JSON])
         BrowserPreferences(
             searchEngine = engine,
             desktopModeByDefault = prefs[Keys.DESKTOP_MODE] ?: false,
@@ -160,6 +182,10 @@ class BrowserRepository(private val context: Context) {
             darkWebPages = prefs[Keys.DARK_WEB_PAGES] ?: false,
             lockIncognitoTabs = prefs[Keys.LOCK_INCOGNITO_TABS] ?: false,
             siteTextZoomMap = siteZoomMap,
+            sitePermissions = sitePermissions,
+            customAllowlistDomains = allowlist,
+            customBlocklistDomains = blocklist,
+            signedInSites = signedInSites,
             readerFontScale = readerFontScale,
             readerTheme = readerTheme,
             blockedThreatCount = prefs[Keys.BLOCKED_COUNT] ?: 0,
@@ -269,6 +295,95 @@ class BrowserRepository(private val context: Context) {
             val current = Companion.parseSiteZoomMap(prefs[Keys.SITE_TEXT_ZOOM_JSON])
             val updated = updateSiteZoomEntry(current, cleanHost, zoomPercent)
             prefs[Keys.SITE_TEXT_ZOOM_JSON] = serializeSiteZoomMap(updated)
+        }
+    }
+
+    suspend fun setSitePermission(host: String, permKey: String, allow: Boolean) {
+        val entryKey = sitePermissionEntryKey(host, permKey) ?: return
+        context.sakeAuraPrefs.edit { prefs ->
+            val current = parseSitePermissionsJson(prefs[Keys.SITE_PERMISSIONS_JSON])
+            val updated = updateSitePermissionEntry(current, entryKey, allow)
+            prefs[Keys.SITE_PERMISSIONS_JSON] = serializeSitePermissionsJson(updated)
+        }
+    }
+
+    suspend fun removeSitePermission(host: String, permKey: String) {
+        val entryKey = sitePermissionEntryKey(host, permKey) ?: return
+        context.sakeAuraPrefs.edit { prefs ->
+            val current = parseSitePermissionsJson(prefs[Keys.SITE_PERMISSIONS_JSON]).toMutableMap()
+            current.remove(entryKey)
+            prefs[Keys.SITE_PERMISSIONS_JSON] = serializeSitePermissionsJson(current)
+        }
+    }
+
+    suspend fun clearAllSitePermissions() {
+        context.sakeAuraPrefs.edit { prefs ->
+            prefs.remove(Keys.SITE_PERMISSIONS_JSON)
+        }
+    }
+
+    suspend fun addCustomBlocklistDomain(raw: String): String? {
+        val normalized = ProxyAndSafetyDetector.normalizeDomainRule(raw) ?: return null
+        context.sakeAuraPrefs.edit { prefs ->
+            val currentBlock = parseDomainRulesJson(prefs[Keys.CUSTOM_BLOCKLIST_JSON]).toMutableSet()
+            val currentAllow = parseDomainRulesJson(prefs[Keys.CUSTOM_ALLOWLIST_JSON]).toMutableSet()
+            currentBlock.add(normalized)
+            currentAllow.remove(normalized)
+            prefs[Keys.CUSTOM_BLOCKLIST_JSON] = serializeDomainRulesJson(currentBlock)
+            prefs[Keys.CUSTOM_ALLOWLIST_JSON] = serializeDomainRulesJson(currentAllow)
+        }
+        return normalized
+    }
+
+    suspend fun removeCustomBlocklistDomain(domain: String) {
+        val normalized = ProxyAndSafetyDetector.normalizeDomainRule(domain) ?: domain.trim().lowercase(Locale.US)
+        context.sakeAuraPrefs.edit { prefs ->
+            val updated = parseDomainRulesJson(prefs[Keys.CUSTOM_BLOCKLIST_JSON]).toMutableSet().apply {
+                remove(normalized)
+            }
+            prefs[Keys.CUSTOM_BLOCKLIST_JSON] = serializeDomainRulesJson(updated)
+        }
+    }
+
+    suspend fun addCustomAllowlistDomain(raw: String): String? {
+        val normalized = ProxyAndSafetyDetector.normalizeDomainRule(raw) ?: return null
+        context.sakeAuraPrefs.edit { prefs ->
+            val currentAllow = parseDomainRulesJson(prefs[Keys.CUSTOM_ALLOWLIST_JSON]).toMutableSet()
+            val currentBlock = parseDomainRulesJson(prefs[Keys.CUSTOM_BLOCKLIST_JSON]).toMutableSet()
+            currentAllow.add(normalized)
+            currentBlock.remove(normalized)
+            prefs[Keys.CUSTOM_ALLOWLIST_JSON] = serializeDomainRulesJson(currentAllow)
+            prefs[Keys.CUSTOM_BLOCKLIST_JSON] = serializeDomainRulesJson(currentBlock)
+        }
+        return normalized
+    }
+
+    suspend fun removeCustomAllowlistDomain(domain: String) {
+        val normalized = ProxyAndSafetyDetector.normalizeDomainRule(domain) ?: domain.trim().lowercase(Locale.US)
+        context.sakeAuraPrefs.edit { prefs ->
+            val updated = parseDomainRulesJson(prefs[Keys.CUSTOM_ALLOWLIST_JSON]).toMutableSet().apply {
+                remove(normalized)
+            }
+            prefs[Keys.CUSTOM_ALLOWLIST_JSON] = serializeDomainRulesJson(updated)
+        }
+    }
+
+    suspend fun recordSignedInSite(url: String, title: String) {
+        if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return
+        context.sakeAuraPrefs.edit { prefs ->
+            val current = parseSignedInSitesJson(prefs[Keys.SIGNED_IN_SITES_JSON])
+            val updated = upsertSignedInSite(current, url, title)
+            prefs[Keys.SIGNED_IN_SITES_JSON] = serializeSignedInSitesJson(updated)
+        }
+    }
+
+    suspend fun removeSignedInSite(host: String) {
+        val clean = normalizeZoomHost(host)
+        if (clean.isBlank()) return
+        context.sakeAuraPrefs.edit { prefs ->
+            val current = parseSignedInSitesJson(prefs[Keys.SIGNED_IN_SITES_JSON])
+            val updated = current.filterNot { it.host == clean }
+            prefs[Keys.SIGNED_IN_SITES_JSON] = serializeSignedInSitesJson(updated)
         }
     }
 
@@ -412,6 +527,153 @@ class BrowserRepository(private val context: Context) {
             val json = JSONObject()
             map.forEach { (k, v) -> json.put(k, clampZoomPercent(v)) }
             return json.toString()
+        }
+
+        fun parseDomainRulesJson(raw: String?): Set<String> {
+            if (raw.isNullOrBlank()) return emptySet()
+            return runCatching {
+                val arr = JSONArray(raw)
+                buildSet {
+                    for (i in 0 until arr.length()) {
+                        val norm = ProxyAndSafetyDetector.normalizeDomainRule(arr.optString(i, ""))
+                        if (norm != null) add(norm)
+                    }
+                }
+            }.getOrDefault(emptySet())
+        }
+
+        fun serializeDomainRulesJson(domains: Set<String>): String {
+            val arr = JSONArray()
+            domains.mapNotNull { ProxyAndSafetyDetector.normalizeDomainRule(it) }
+                .distinct()
+                .sorted()
+                .take(100)
+                .forEach { arr.put(it) }
+            return arr.toString()
+        }
+
+        fun parseSignedInSitesJson(raw: String?): List<SignedInSiteRecord> {
+            if (raw.isNullOrBlank()) return emptyList()
+            return runCatching {
+                val arr = JSONArray(raw)
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val host = normalizeZoomHost(obj.optString("host", ""))
+                        val url = obj.optString("url", "").trim()
+                        val title = obj.optString("title", "").trim().ifBlank { host }
+                        val detectedAt = obj.optLong("lastDetectedAt", 0L)
+                        if (host.isNotBlank() && (url.startsWith("http://", true) || url.startsWith("https://", true))) {
+                            add(SignedInSiteRecord(host = host, url = url, title = title, lastDetectedAt = detectedAt))
+                        }
+                    }
+                }.sortedByDescending { it.lastDetectedAt }
+            }.getOrDefault(emptyList())
+        }
+
+        fun serializeSignedInSitesJson(sites: List<SignedInSiteRecord>): String {
+            val arr = JSONArray()
+            sites.take(25).forEach { site ->
+                arr.put(
+                    JSONObject().apply {
+                        put("host", site.host)
+                        put("url", site.url)
+                        put("title", site.title)
+                        put("lastDetectedAt", site.lastDetectedAt)
+                    }
+                )
+            }
+            return arr.toString()
+        }
+
+        fun upsertSignedInSite(
+            existing: List<SignedInSiteRecord>,
+            url: String,
+            title: String,
+            nowMillis: Long = System.currentTimeMillis()
+        ): List<SignedInSiteRecord> {
+            val parsedHost = runCatching { Uri.parse(url).host }.getOrNull().orEmpty()
+            val cleanHost = normalizeZoomHost(parsedHost)
+            if (cleanHost.isBlank()) return existing
+            val cleanTitle = title.trim().ifBlank { cleanHost }.take(80)
+            val record = SignedInSiteRecord(
+                host = cleanHost,
+                url = url.trim(),
+                title = cleanTitle,
+                lastDetectedAt = nowMillis
+            )
+            return (listOf(record) + existing.filterNot { it.host == cleanHost }).take(25)
+        }
+
+        const val PERM_GEOLOCATION = "geolocation"
+        const val PERM_NOTIFICATIONS = "notifications"
+        const val PERM_PROTECTED_MEDIA = "protected_media"
+
+        fun normalizePermissionKey(permKey: String): String =
+            permKey.trim().lowercase(Locale.US).replace(Regex("[^a-z0-9_]+"), "")
+
+        fun sitePermissionEntryKey(host: String, permKey: String): String? {
+            val cleanHost = normalizeZoomHost(host)
+            val cleanPerm = normalizePermissionKey(permKey)
+            if (cleanHost.isBlank() || cleanPerm.isBlank()) return null
+            return "$cleanHost|$cleanPerm"
+        }
+
+        fun permissionDisplayLabel(permKey: String): String = when (normalizePermissionKey(permKey)) {
+            PERM_GEOLOCATION -> "Location"
+            PERM_NOTIFICATIONS -> "Notifications"
+            PERM_PROTECTED_MEDIA -> "Protected Media Playback"
+            "xr" -> "XR / VR Device"
+            else -> "Site Permission"
+        }
+
+        fun parseSitePermissionsJson(raw: String?): Map<String, Boolean> {
+            if (raw.isNullOrBlank()) return emptyMap()
+            return runCatching {
+                val json = JSONObject(raw)
+                buildMap {
+                    val keys = json.keys()
+                    while (keys.hasNext()) {
+                        val rawKey = keys.next()
+                        val parts = rawKey.split('|', limit = 2)
+                        if (parts.size == 2) {
+                            val canonical = sitePermissionEntryKey(parts[0], parts[1])
+                            if (canonical != null) {
+                                put(canonical, json.optBoolean(rawKey, false))
+                            }
+                        }
+                    }
+                }
+            }.getOrDefault(emptyMap())
+        }
+
+        fun updateSitePermissionEntry(
+            existing: Map<String, Boolean>,
+            entryKey: String,
+            allow: Boolean
+        ): Map<String, Boolean> {
+            val next = existing.toMutableMap()
+            if (next.size >= 120 && !next.containsKey(entryKey)) {
+                next.keys.firstOrNull()?.let { next.remove(it) }
+            }
+            next[entryKey] = allow
+            return next
+        }
+
+        fun serializeSitePermissionsJson(map: Map<String, Boolean>): String {
+            val json = JSONObject()
+            map.entries.take(120).forEach { (k, v) -> json.put(k, v) }
+            return json.toString()
+        }
+
+        fun extractPermissionsForHost(map: Map<String, Boolean>, host: String): List<Pair<String, Boolean>> {
+            val cleanHost = normalizeZoomHost(host)
+            if (cleanHost.isBlank()) return emptyList()
+            val prefix = "$cleanHost|"
+            return map.entries
+                .filter { it.key.startsWith(prefix) }
+                .map { it.key.removePrefix(prefix) to it.value }
+                .sortedBy { permissionDisplayLabel(it.first) }
         }
     }
 }

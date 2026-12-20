@@ -3,11 +3,13 @@ package com.example.engine
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.util.Base64
 import android.util.Log
 import com.example.data.SpeedProfile
 import com.example.data.readBootSpeedProfile
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
 import org.json.JSONObject
 import org.mozilla.geckoview.ContentBlocking
 import org.mozilla.geckoview.GeckoResult
@@ -37,6 +39,14 @@ data class AuthedHtmlFetchResult(
     val html: String
 )
 
+data class AuthedBytesFetchResult(
+    val ok: Boolean,
+    val status: Int,
+    val finalUrl: String,
+    val contentType: String,
+    val bytes: ByteArray
+)
+
 object GeckoEngineProvider {
     private const val TAG = "GeckoEngineProvider"
     private const val EXTENSION_LOCATION = "resource://android/assets/extensions/sakeaura_guard/"
@@ -58,6 +68,7 @@ object GeckoEngineProvider {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val pendingDomCaptures = ConcurrentHashMap<String, CompletableDeferred<LiveDomCapture?>>()
     private val pendingHtmlFetches = ConcurrentHashMap<String, CompletableDeferred<AuthedHtmlFetchResult?>>()
+    private val pendingBytesFetches = ConcurrentHashMap<String, CompletableDeferred<AuthedBytesFetchResult?>>()
 
     fun setGuardEventListener(listener: ((GuardExtensionEvent) -> Unit)?) {
         guardListener = listener
@@ -68,6 +79,12 @@ object GeckoEngineProvider {
 
     @Volatile
     private var pendingSiteZooms: Map<String, Int> = emptyMap()
+
+    @Volatile
+    private var pendingCustomAllowlist: Set<String> = emptySet()
+
+    @Volatile
+    private var pendingCustomBlocklist: Set<String> = emptySet()
 
     fun updateTrackerBlocking(enabled: Boolean) {
         pendingTrackerBlocking = enabled
@@ -81,6 +98,12 @@ object GeckoEngineProvider {
 
     fun updateSiteZooms(zooms: Map<String, Int>) {
         pendingSiteZooms = zooms.toMap()
+        pushPerfConfig()
+    }
+
+    fun updateCustomDomainRules(allowlist: Set<String>, blocklist: Set<String>) {
+        pendingCustomAllowlist = allowlist.toSet()
+        pendingCustomBlocklist = blocklist.toSet()
         pushPerfConfig()
     }
 
@@ -103,6 +126,8 @@ object GeckoEngineProvider {
         val trackerVal = pendingTrackerBlocking
         val darkVal = pendingDarkWebPages
         val zoomsSnapshot = pendingSiteZooms
+        val allowSnapshot = pendingCustomAllowlist
+        val blockSnapshot = pendingCustomBlocklist
         mainHandler.post {
             runCatching {
                 val zoomsJson = JSONObject()
@@ -114,6 +139,8 @@ object GeckoEngineProvider {
                     put("trackerBlocking", trackerVal)
                     put("darkWebPages", darkVal)
                     put("siteZooms", zoomsJson)
+                    put("customAllowlist", JSONArray(allowSnapshot.toList()))
+                    put("customBlocklist", JSONArray(blockSnapshot.toList()))
                 }
                 port.postMessage(payload)
             }
@@ -165,6 +192,30 @@ object GeckoEngineProvider {
             withTimeoutOrNull(timeoutMs) { deferred.await() }
         } finally {
             pendingHtmlFetches.remove(reqId)
+        }
+    }
+
+    suspend fun fetchSameOriginBytesWithSession(url: String, timeoutMs: Long = 15000L): AuthedBytesFetchResult? {
+        val port = guardPort ?: return null
+        val reqId = UUID.randomUUID().toString()
+        val deferred = CompletableDeferred<AuthedBytesFetchResult?>()
+        pendingBytesFetches[reqId] = deferred
+        mainHandler.post {
+            runCatching {
+                val payload = JSONObject().apply {
+                    put("type", "FETCH_SAME_ORIGIN_BYTES")
+                    put("requestId", reqId)
+                    put("url", url)
+                }
+                port.postMessage(payload)
+            }.onFailure {
+                deferred.complete(null)
+            }
+        }
+        return try {
+            withTimeoutOrNull(timeoutMs) { deferred.await() }
+        } finally {
+            pendingBytesFetches.remove(reqId)
         }
     }
 
@@ -228,6 +279,24 @@ object GeckoEngineProvider {
                                 html = json.optString("html", "")
                             )
                             pendingHtmlFetches.remove(reqId)?.complete(result)
+                        }
+                        "FETCH_BYTES_RESULT" -> {
+                            val reqId = json.optString("requestId", "")
+                            val ok = json.optBoolean("ok", false)
+                            val b64 = json.optString("base64", "")
+                            val decoded = if (ok && b64.isNotBlank()) {
+                                runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull() ?: ByteArray(0)
+                            } else {
+                                ByteArray(0)
+                            }
+                            val result = AuthedBytesFetchResult(
+                                ok = ok && decoded.isNotEmpty(),
+                                status = json.optInt("status", 0),
+                                finalUrl = json.optString("finalUrl", ""),
+                                contentType = json.optString("contentType", ""),
+                                bytes = decoded
+                            )
+                            pendingBytesFetches.remove(reqId)?.complete(result)
                         }
                         else -> {
                             val event = GuardExtensionEvent(

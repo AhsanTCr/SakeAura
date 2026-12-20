@@ -6,6 +6,7 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import com.example.browser.WebAppShortcutHelper
+import com.example.engine.AuthedBytesFetchResult
 import com.example.engine.AuthedHtmlFetchResult
 import com.example.engine.LiveDomCapture
 import com.example.shield.ProxyAndSafetyDetector
@@ -49,6 +50,15 @@ data class SyncSiteOutcome(
     val pageCount: Int = 1,
     val isAuthenticatedSnapshot: Boolean = false
 )
+
+data class StorageUsageBreakdown(
+    val offlineBundlesBytes: Long = 0L,
+    val webCacheBytes: Long = 0L,
+    val offlineSiteCount: Int = 0
+) {
+    val totalBytes: Long
+        get() = offlineBundlesBytes + webCacheBytes
+}
 
 private data class CrawledPage(
     val requestedUrl: String,
@@ -237,6 +247,7 @@ class OfflineSiteManager(
         allowMultiPage: Boolean = true,
         liveInitialCapture: LiveDomCapture? = null,
         authedFetcher: (suspend (String) -> AuthedHtmlFetchResult?)? = null,
+        authedAssetFetcher: (suspend (String) -> AuthedBytesFetchResult?)? = null,
         onProgress: ((BundleProgressSnapshot) -> Unit)? = null
     ): Result<SyncSiteOutcome> = withContext(Dispatchers.IO) {
         val normalized = normalizeUrl(rawUrl)
@@ -325,6 +336,7 @@ class OfflineSiteManager(
 
             val isAuthenticatedSnapshot = when {
                 liveInitialCapture != null && !rootLooksLikeLogin -> true
+                rootPayload.viaAuthenticatedSession && !rootLooksLikeLogin -> true
                 existing?.isAuthenticatedSnapshot == true && !rootLooksLikeLogin -> true
                 else -> false
             }
@@ -401,7 +413,8 @@ class OfflineSiteManager(
                     semaphore = semaphore,
                     assetCounter = assetCounter,
                     fileIndexCounter = fileIndexCounter,
-                    urlToAssetRelPath = urlToAssetRelPath
+                    urlToAssetRelPath = urlToAssetRelPath,
+                    authedAssetFetcher = authedAssetFetcher
                 )
             }
 
@@ -518,7 +531,8 @@ class OfflineSiteManager(
                         semaphore = semaphore,
                         assetCounter = assetCounter,
                         fileIndexCounter = fileIndexCounter,
-                        urlToAssetRelPath = urlToAssetRelPath
+                        urlToAssetRelPath = urlToAssetRelPath,
+                        authedAssetFetcher = authedAssetFetcher
                     )
                 }
 
@@ -716,7 +730,8 @@ class OfflineSiteManager(
         semaphore: Semaphore,
         assetCounter: AtomicInteger,
         fileIndexCounter: AtomicInteger,
-        urlToAssetRelPath: ConcurrentHashMap<String, String>
+        urlToAssetRelPath: ConcurrentHashMap<String, String>,
+        authedAssetFetcher: (suspend (String) -> AuthedBytesFetchResult?)? = null
     ): String = coroutineScope {
         val stylesheetTags = STYLESHEET_LINK_REGEX.findAll(rawHtml).toList().take(maxStylesheets)
         val iconTags = ICON_LINK_REGEX.findAll(rawHtml).toList().take(3)
@@ -740,6 +755,10 @@ class OfflineSiteManager(
             val result = semaphore.withPermit {
                 currentCoroutineContext().ensureActive()
                 urlToAssetRelPath[url]?.let { return@withPermit it }
+                var fetchedBytes: ByteArray? = null
+                var fetchedMime = ""
+                var shouldTryAuthed = false
+
                 runCatching {
                     val req = Request.Builder()
                         .url(url)
@@ -747,26 +766,41 @@ class OfflineSiteManager(
                         .header("Referer", referer)
                         .build()
                     assetClient.newCall(req).execute().use { resp ->
-                        if (!resp.isSuccessful) return@use null
-                        if (ProxyAndSafetyDetector.evaluateUrl(resp.request.url.toString(), extraBlockedDomains).isBlocked) {
-                            return@use null
+                        if (resp.code == 401 || resp.code == 403) {
+                            shouldTryAuthed = true
+                            return@use
                         }
-                        val body = resp.body ?: return@use null
-                        if (body.contentLength() > maxBytes) return@use null
-                        val bytes = readLimitedBytes(body.byteStream(), maxBytes) ?: return@use null
-                        if (bytes.isEmpty()) return@use null
-                        if (totalBundleBytes.get() + bytes.size > maxBundleBytes) return@use null
-
-                        val mime = resp.header("Content-Type")?.substringBefore(';')?.trim().orEmpty()
-                        val ext = OfflineCrawlerHelpers.extensionForMimeOrUrl(mime, url, fallbackExt)
-                        val name = "a_${fileIndexCounter.incrementAndGet()}.$ext"
-                        val outFile = File(assetsDir, name)
-                        outFile.writeBytes(bytes)
-                        totalBundleBytes.addAndGet(bytes.size.toLong())
-                        assetCounter.incrementAndGet()
-                        "assets/$name"
+                        if (!resp.isSuccessful) return@use
+                        if (ProxyAndSafetyDetector.evaluateUrl(resp.request.url.toString(), extraBlockedDomains).isBlocked) {
+                            return@use
+                        }
+                        val body = resp.body ?: return@use
+                        if (body.contentLength() > maxBytes) return@use
+                        val bytes = readLimitedBytes(body.byteStream(), maxBytes) ?: return@use
+                        if (bytes.isNotEmpty()) {
+                            fetchedBytes = bytes
+                            fetchedMime = resp.header("Content-Type")?.substringBefore(';')?.trim().orEmpty()
+                        }
                     }
-                }.getOrNull()
+                }
+
+                if (fetchedBytes == null && authedAssetFetcher != null && shouldTryAuthed) {
+                    val authed = runCatching { authedAssetFetcher.invoke(url) }.getOrNull()
+                    if (authed != null && authed.ok && authed.bytes.isNotEmpty() && authed.bytes.size <= maxBytes) {
+                        fetchedBytes = authed.bytes
+                        fetchedMime = authed.contentType.substringBefore(';').trim()
+                    }
+                }
+
+                val bytes = fetchedBytes ?: return@withPermit null
+                if (totalBundleBytes.get() + bytes.size > maxBundleBytes) return@withPermit null
+                val ext = OfflineCrawlerHelpers.extensionForMimeOrUrl(fetchedMime, url, fallbackExt)
+                val name = "a_${fileIndexCounter.incrementAndGet()}.$ext"
+                val outFile = File(assetsDir, name)
+                outFile.writeBytes(bytes)
+                totalBundleBytes.addAndGet(bytes.size.toLong())
+                assetCounter.incrementAndGet()
+                "assets/$name"
             }
             if (result != null) urlToAssetRelPath[url] = result
             return result
@@ -786,6 +820,12 @@ class OfflineSiteManager(
                 }
                 val cssText = semaphore.withPermit {
                     fetchTextAsset(resolved, userAgent, baseUrl, extraBlockedDomains, MAX_CSS_BYTES)
+                        ?: authedAssetFetcher?.let { fetcher ->
+                            val authed = runCatching { fetcher.invoke(resolved) }.getOrNull()
+                            if (authed != null && authed.ok && authed.bytes.isNotEmpty() && authed.bytes.size <= MAX_CSS_BYTES) {
+                                String(authed.bytes, StandardCharsets.UTF_8)
+                            } else null
+                        }
                 } ?: return@async null
 
                 val rewrittenCss = rewriteCssUrlsToLocal(
@@ -921,13 +961,36 @@ class OfflineSiteManager(
         return out.toByteArray()
     }
 
-    private fun directorySizeBytes(dir: File): Long {
-        if (!dir.exists()) return 0L
-        var sum = 0L
-        dir.walkTopDown().forEach { f ->
-            if (f.isFile) sum += f.length()
+    private fun directorySizeBytes(dir: File): Long = computeDirectorySize(dir)
+
+    suspend fun computeStorageBreakdown(offlineSiteCount: Int): StorageUsageBreakdown = withContext(Dispatchers.IO) {
+        val offlineBytes = computeDirectorySize(offlineDir)
+        val appCache = computeDirectorySize(context.cacheDir)
+        val codeCache = context.codeCacheDir?.let { cc ->
+            if (cc.canonicalPath != context.cacheDir.canonicalPath) computeDirectorySize(cc) else 0L
+        } ?: 0L
+        StorageUsageBreakdown(
+            offlineBundlesBytes = offlineBytes,
+            webCacheBytes = appCache + codeCache,
+            offlineSiteCount = offlineSiteCount
+        )
+    }
+
+    suspend fun clearWebCacheDirectories(): Long = withContext(Dispatchers.IO) {
+        var freed = 0L
+        context.cacheDir.listFiles()?.forEach { child ->
+            freed += computeDirectorySize(child)
+            runCatching { child.deleteRecursively() }
         }
-        return sum
+        context.codeCacheDir?.let { cc ->
+            if (cc.canonicalPath != context.cacheDir.canonicalPath) {
+                cc.listFiles()?.forEach { child ->
+                    freed += computeDirectorySize(child)
+                    runCatching { child.deleteRecursively() }
+                }
+            }
+        }
+        freed
     }
 
     suspend fun recordVisitOnly(
@@ -947,7 +1010,9 @@ class OfflineSiteManager(
         desktopMode: Boolean,
         extraBlockedDomains: Set<String>,
         autoCacheEnabled: Boolean = false,
-        includeFullAssets: Boolean = true
+        includeFullAssets: Boolean = true,
+        authedFetcher: (suspend (String) -> AuthedHtmlFetchResult?)? = null,
+        authedAssetFetcher: (suspend (String) -> AuthedBytesFetchResult?)? = null
     ): SyncSiteOutcome? = withContext(Dispatchers.IO) {
         if (!isSuitableForHtmlSnapshot(rawUrl)) return@withContext null
         val normalized = normalizeUrl(rawUrl)
@@ -974,13 +1039,18 @@ class OfflineSiteManager(
 
         // Only auto-download in background when user explicitly turned on Auto-cache repeat visits
         if (autoCacheEnabled && (placeholder.isPinnedOffline || nextVisits >= 2) && isNetworkAvailable()) {
+            if (existing?.isAuthenticatedSnapshot == true && authedFetcher == null) {
+                return@withContext null
+            }
             return@withContext downloadAndCacheSite(
                 rawUrl = normalized,
                 titleHint = titleHint,
                 desktopMode = desktopMode,
                 pinOffline = placeholder.isPinnedOffline,
                 extraBlockedDomains = extraBlockedDomains,
-                includeFullAssets = includeFullAssets
+                includeFullAssets = includeFullAssets,
+                authedFetcher = authedFetcher,
+                authedAssetFetcher = authedAssetFetcher
             ).getOrNull()
         }
         null
@@ -990,6 +1060,7 @@ class OfflineSiteManager(
         extraBlockedDomains: Set<String>,
         includeFullAssets: Boolean = true,
         authedFetcher: (suspend (String) -> AuthedHtmlFetchResult?)? = null,
+        authedAssetFetcher: (suspend (String) -> AuthedBytesFetchResult?)? = null,
         onSiteProgress: ((index: Int, total: Int, site: OfflineSiteEntity, snapshot: BundleProgressSnapshot) -> Unit)? = null
     ): Pair<Int, Int> = withContext(Dispatchers.IO) {
         if (!isNetworkAvailable()) return@withContext 0 to 0
@@ -1006,6 +1077,7 @@ class OfflineSiteManager(
                 extraBlockedDomains = extraBlockedDomains,
                 includeFullAssets = includeFullAssets,
                 authedFetcher = authedFetcher,
+                authedAssetFetcher = authedAssetFetcher,
                 onProgress = { snap -> onSiteProgress?.invoke(idx, sites.size, site, snap) }
             )
             if (res.isSuccess) {
@@ -1119,11 +1191,21 @@ class OfflineSiteManager(
             RegexOption.IGNORE_CASE
         )
 
+        fun computeDirectorySize(dir: File?): Long {
+            if (dir == null || !dir.exists()) return 0L
+            if (dir.isFile) return dir.length()
+            var sum = 0L
+            dir.walkTopDown().forEach { f ->
+                if (f.isFile) sum += f.length()
+            }
+            return sum
+        }
+
         fun formatBytes(bytes: Long): String {
             return if (bytes >= 1024L * 1024L) {
                 String.format(Locale.US, "%.1f MB", bytes / (1024f * 1024f))
             } else {
-                "${(bytes / 1024L).coerceAtLeast(1L)} KB"
+                "${(bytes / 1024L).coerceAtLeast(0L)} KB"
             }
         }
     }

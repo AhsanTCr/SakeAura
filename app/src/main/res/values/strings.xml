@@ -1,13 +1,13 @@
 <resources>
     <string name="app_name">SakeAura</string>
-    <string name="omnibox_hint">Search safely or enter URL</string>
+    <string name="omnibox_hint">Search or enter web address</string>
     <string name="shield_active">Shield Active</string>
-    <string name="incognito_shield_active">Incognito • Shield Locked</string>
+    <string name="incognito_shield_active">Private Session</string>
     <string name="tab_closed_proxy">Blocked proxy tab closed</string>
     <string name="tab_closed_safety">Unsafe destination blocked</string>
-    <string name="speed_dial_title">Speed Dial</string>
+    <string name="speed_dial_title">Workspace</string>
     <string name="tabs_title">Tabs</string>
-    <string name="settings_title">Browser Settings</string>
+    <string name="settings_title">Settings</string>
     <string name="downloads_title">Downloads</string>
     <string name="history_title">History</string>
     <string name="bookmarks_title">Bookmarks</string>
@@ -18,7 +18,7 @@
     <string name="cd_home">Home</string>
     <string name="cd_tabs">Open tabs switcher</string>
     <string name="cd_menu">Browser menu</string>
-    <string name="cd_shield">Protection status</string>
+    <string name="cd_shield">Site security and privacy</string>
     <string name="cd_new_tab">New tab</string>
     <string name="cd_new_incognito_tab">New incognito tab</string>
     <string name="cd_close_tab">Close tab</string>
@@ -28,9 +28,10 @@
     <string name="cd_find_in_page">Find in page</string>
     <string name="cd_desktop_site">Toggle desktop site</string>
     <string name="cd_download_file">Download file</string>
-    <string name="cd_download_site_offline">Download &amp; sync site offline</string>
-    <string name="cd_predownload_site">Pre-download site before loading</string>
+    <string name="cd_download_site_offline">Save site offline</string>
+    <string name="cd_predownload_site">Pre-download site</string>
     <string name="cd_account_sync">Account and sync settings</string>
+    <string name="cd_scan_qr">Scan QR code</string>
     <string name="sign_in_with_google">Sign in with Google</string>
     <string name="offline_bundle_url_hint">https://example.com</string>
 </resources>

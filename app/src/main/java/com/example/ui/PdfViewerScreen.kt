@@ -9,6 +9,7 @@ import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -45,7 +46,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -59,7 +59,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -174,12 +173,19 @@ fun PdfViewerScreen(
             .background(MaterialTheme.colorScheme.background)
             .navigationBarsPadding()
     ) {
-        Surface(
-            color = MaterialTheme.colorScheme.surface,
-            tonalElevation = 2.dp,
-            modifier = Modifier.fillMaxWidth()
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(horizontal = 12.dp, vertical = 6.dp)
         ) {
-            Column(modifier = Modifier.statusBarsPadding()) {
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                shadowElevation = 2.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -189,13 +195,21 @@ fun PdfViewerScreen(
                     IconButton(onClick = onClose, modifier = Modifier.testTag("pdf_close_button")) {
                         Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Close PDF")
                     }
-                    Icon(
-                        imageVector = Icons.Outlined.PictureAsPdf,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(Modifier.width(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Outlined.PictureAsPdf,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(10.dp))
                     Column(
                         modifier = Modifier
                             .weight(1f)
@@ -213,7 +227,7 @@ fun PdfViewerScreen(
                         session?.let { holder ->
                             val jumpHint = if (holder.pageCount > 1) " • Tap to jump" else ""
                             Text(
-                                text = "Page ${(currentPageIndex + 1).coerceAtMost(holder.pageCount)} of ${holder.pageCount} • ${(zoomScale * 100).toInt()}%$jumpHint",
+                                text = "Page ${(currentPageIndex + 1).coerceAtMost(holder.pageCount)}/${holder.pageCount} • ${(zoomScale * 100).toInt()}%$jumpHint",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary,
                                 maxLines = 1,
@@ -259,7 +273,6 @@ fun PdfViewerScreen(
                         Icon(Icons.Outlined.Share, contentDescription = "Open externally")
                     }
                 }
-                HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.surfaceVariant)
             }
         }
 
@@ -271,24 +284,31 @@ fun PdfViewerScreen(
         ) {
             when {
                 loadError != null -> {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                         modifier = Modifier.padding(24.dp)
                     ) {
-                        Icon(
-                            Icons.Outlined.PictureAsPdf,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.size(48.dp)
-                        )
-                        Spacer(Modifier.height(12.dp))
-                        Text("Could not open PDF", style = MaterialTheme.typography.titleMedium)
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            loadError.orEmpty(),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.padding(24.dp)
+                        ) {
+                            Icon(
+                                Icons.Outlined.PictureAsPdf,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(44.dp)
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            Text("Could not open PDF", style = MaterialTheme.typography.titleLarge)
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                loadError.orEmpty(),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
                 session == null -> {
@@ -333,8 +353,8 @@ fun PdfViewerScreen(
                         LazyColumn(
                             state = listState,
                             userScrollEnabled = zoomScale <= 1.05f,
-                            contentPadding = PaddingValues(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            contentPadding = PaddingValues(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(14.dp),
                             modifier = Modifier
                                 .fillMaxSize()
                                 .graphicsLayer {
@@ -372,6 +392,7 @@ fun PdfViewerScreen(
                     onValueChange = { raw -> pageInput = raw.filter { it.isDigit() }.take(5) },
                     label = { Text("Page (1–${activeHolder.pageCount})") },
                     singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -422,7 +443,6 @@ private fun PdfPageItem(
             holder.mutex.withLock {
                 runCatching {
                     holder.renderer.openPage(pageIndex).use { page ->
-                        // Render once at crisp, Android 7.1 RAM-safe resolution; GPU handles pinch zoom smoothly.
                         val maxWidth = 1200
                         val ratio = page.height.toFloat() / page.width.toFloat().coerceAtLeast(1f)
                         val targetH = (maxWidth * ratio).toInt().coerceIn(400, 2200)
@@ -443,7 +463,6 @@ private fun PdfPageItem(
     DisposableEffect(bitmap) {
         val bmp = bitmap
         onDispose {
-            // Recycle safely when page leaves composition to avoid Android 7 OOM
             if (bmp != null && !bmp.isRecycled) {
                 bmp.recycle()
             }
@@ -451,8 +470,9 @@ private fun PdfPageItem(
     }
 
     Card(
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(12.dp),
         colors = CardDefaults.cardColors(containerColor = Color.White),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
         modifier = Modifier
             .fillMaxWidth()
