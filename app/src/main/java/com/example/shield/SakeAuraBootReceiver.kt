@@ -16,8 +16,14 @@ class SakeAuraBootReceiver : BroadcastReceiver() {
         val provider = DnsBootPrefs.readProvider(appContext)
         DnsBootPrefs.loadCustomRulesIntoDetector(appContext)
 
-        // Re-enforce OS Private DNS if Device Owner or WRITE_SECURE_SETTINGS is available.
-        DevicePolicyHelper.enforceStrictPoliciesIfPermitted(appContext, provider)
+        // Silently restore OS Private DNS and keep periodic watchdog scheduled if permitted.
+        val autoRestore = DnsBootPrefs.isPrivateDnsAutoRestoreEnabled(appContext)
+        PrivateDnsWatchdog.syncPeriodicWatchdogJob(appContext, autoRestore)
+        if (autoRestore) {
+            PrivateDnsWatchdog.checkAndRestoreIfNeeded(appContext)
+        } else if (DevicePolicyHelper.isDeviceOwner(appContext)) {
+            DevicePolicyHelper.enforceStrictPoliciesIfPermitted(appContext, provider)
+        }
 
         // Auto-restart local DNS shield VPN if previously enabled and consent is still active.
         if (DnsBootPrefs.isAutoStartEnabled(appContext) && VpnService.prepare(appContext) == null) {

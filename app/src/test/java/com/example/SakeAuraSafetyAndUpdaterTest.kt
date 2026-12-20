@@ -17,6 +17,7 @@ import com.example.shield.BlockCategory
 import com.example.shield.DnsBlockedLogBuffer
 import com.example.shield.DnsBlockedLogEntry
 import com.example.shield.DnsPacketFilter
+import com.example.shield.PrivateDnsWatchdog
 import java.io.File
 import java.nio.charset.StandardCharsets
 import kotlin.io.path.createTempDirectory
@@ -622,5 +623,26 @@ class SakeAuraSafetyAndUpdaterTest {
             BrowserRepository.serializeApkScanLogsJson(apkLogs)
         )
         assertEquals(apkLogs, roundTripApk)
+    }
+
+    @Test
+    fun `detects private dns drift accurately for silent auto-restore`() {
+        val expected = "adult-filter-dns.cleanbrowsing.org"
+        assertTrue(PrivateDnsWatchdog.shouldRestorePrivateDns("off", expected, expected, autoRestoreEnabled = true))
+        assertTrue(PrivateDnsWatchdog.shouldRestorePrivateDns("opportunistic", "", expected, autoRestoreEnabled = true))
+        assertTrue(PrivateDnsWatchdog.shouldRestorePrivateDns("hostname", "dns.google", expected, autoRestoreEnabled = true))
+        assertTrue(PrivateDnsWatchdog.shouldRestorePrivateDns(null, null, expected, autoRestoreEnabled = true))
+
+        assertFalse(PrivateDnsWatchdog.shouldRestorePrivateDns("hostname", expected, expected, autoRestoreEnabled = true))
+        assertFalse(
+            PrivateDnsWatchdog.shouldRestorePrivateDns(
+                "HOSTNAME",
+                "  ADULT-FILTER-DNS.CLEANBROWSING.ORG ",
+                expected,
+                autoRestoreEnabled = true
+            )
+        )
+        assertFalse(PrivateDnsWatchdog.shouldRestorePrivateDns("off", "", expected, autoRestoreEnabled = false))
+        assertFalse(PrivateDnsWatchdog.shouldRestorePrivateDns("off", "", "", autoRestoreEnabled = true))
     }
 }

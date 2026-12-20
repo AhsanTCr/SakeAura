@@ -91,6 +91,9 @@ object DnsBootPrefs {
     private const val KEY_PROVIDER = "dns_provider"
     private const val KEY_BLOCKLIST = "dns_custom_blocklist"
     private const val KEY_ALLOWLIST = "dns_custom_allowlist"
+    private const val KEY_PRIVATE_DNS_AUTO_RESTORE = "private_dns_auto_restore"
+    private const val KEY_AUTO_RESTORE_COUNT = "private_dns_auto_restore_count"
+    private const val KEY_AUTO_RESTORE_LAST_MS = "private_dns_auto_restore_last_ms"
 
     fun setAutoStart(context: Context, enabled: Boolean) {
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -102,6 +105,36 @@ object DnsBootPrefs {
     fun isAutoStartEnabled(context: Context): Boolean {
         return context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .getBoolean(KEY_AUTO_START, false)
+    }
+
+    fun setPrivateDnsAutoRestore(context: Context, enabled: Boolean) {
+        context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_PRIVATE_DNS_AUTO_RESTORE, enabled)
+            .apply()
+    }
+
+    fun isPrivateDnsAutoRestoreEnabled(context: Context): Boolean {
+        return context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_PRIVATE_DNS_AUTO_RESTORE, true)
+    }
+
+    fun recordAutoRestoreEvent(context: Context, timestampMillis: Long): PrivateDnsRestoreStats {
+        val sp = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val nextCount = sp.getInt(KEY_AUTO_RESTORE_COUNT, 0) + 1
+        sp.edit()
+            .putInt(KEY_AUTO_RESTORE_COUNT, nextCount)
+            .putLong(KEY_AUTO_RESTORE_LAST_MS, timestampMillis)
+            .apply()
+        return PrivateDnsRestoreStats(restoreCount = nextCount, lastRestoredAtMillis = timestampMillis)
+    }
+
+    fun readAutoRestoreStats(context: Context): PrivateDnsRestoreStats {
+        val sp = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        return PrivateDnsRestoreStats(
+            restoreCount = sp.getInt(KEY_AUTO_RESTORE_COUNT, 0),
+            lastRestoredAtMillis = sp.getLong(KEY_AUTO_RESTORE_LAST_MS, 0L)
+        )
     }
 
     fun saveProvider(context: Context, provider: StrictDnsProvider) {
@@ -321,6 +354,8 @@ class SakeAuraDnsVpnService : VpnService() {
                 activeProvider = StrictDnsProvider.entries.firstOrNull { it.name == providerName }
                     ?: DnsBootPrefs.readProvider(applicationContext)
                 DnsBootPrefs.saveProvider(applicationContext, activeProvider)
+                PrivateDnsWatchdog.registerSettingsObserver(applicationContext)
+                PrivateDnsWatchdog.checkAndRestoreIfNeeded(applicationContext)
                 startVpnTunnel()
                 return START_STICKY
             }
@@ -431,6 +466,7 @@ class SakeAuraDnsVpnService : VpnService() {
     }
 
     private fun stopVpnTunnel() {
+        PrivateDnsWatchdog.unregisterSettingsObserver(applicationContext)
         tunnelJob?.cancel()
         tunnelJob = null
         serviceScope?.cancel()

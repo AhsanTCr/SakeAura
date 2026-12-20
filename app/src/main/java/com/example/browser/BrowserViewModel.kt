@@ -38,6 +38,7 @@ import com.example.shield.DevicePolicyHelper
 import com.example.shield.DeviceProtectionStatus
 import com.example.shield.DnsBlockedLogEntry
 import com.example.shield.DnsBootPrefs
+import com.example.shield.PrivateDnsWatchdog
 import com.example.shield.ProxyAndSafetyDetector
 import com.example.shield.SafeSearchEnforcer
 import com.example.shield.SakeAuraDnsVpnService
@@ -345,6 +346,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
         viewModelScope.launch {
             repository.preferences.collect { prefs ->
+                DnsBootPrefs.setPrivateDnsAutoRestore(appContext, prefs.privateDnsAutoRestoreEnabled)
+                PrivateDnsWatchdog.loadStats(appContext)
+                PrivateDnsWatchdog.syncPeriodicWatchdogJob(appContext, prefs.privateDnsAutoRestoreEnabled)
+                if (prefs.privateDnsAutoRestoreEnabled) {
+                    PrivateDnsWatchdog.checkAndRestoreIfNeeded(appContext)
+                }
                 _deviceProtectionStatus.value = DevicePolicyHelper.readStatus(appContext, prefs.strictDnsProvider)
             }
         }
@@ -2030,9 +2037,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun refreshDeviceProtectionStatus() {
+        val prefs = preferences.value
+        PrivateDnsWatchdog.loadStats(appContext)
+        PrivateDnsWatchdog.syncPeriodicWatchdogJob(appContext, prefs.privateDnsAutoRestoreEnabled)
+        if (prefs.privateDnsAutoRestoreEnabled) {
+            PrivateDnsWatchdog.checkAndRestoreIfNeeded(appContext)
+        }
         _deviceProtectionStatus.value = DevicePolicyHelper.readStatus(
             appContext,
-            preferences.value.strictDnsProvider
+            prefs.strictDnsProvider
         )
     }
 
@@ -2055,6 +2068,23 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 if (enabled) "DNS shield will auto-start on boot"
                 else "DNS shield auto-start disabled"
             )
+        }
+    }
+
+    fun setPrivateDnsAutoRestoreEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setPrivateDnsAutoRestoreEnabled(enabled)
+            PrivateDnsWatchdog.syncPeriodicWatchdogJob(appContext, enabled)
+            if (enabled) {
+                val repaired = PrivateDnsWatchdog.checkAndRestoreIfNeeded(appContext)
+                refreshDeviceProtectionStatus()
+                _toastEvents.tryEmit(
+                    if (repaired) "Private DNS auto-restore enabled & restored now"
+                    else "Silent Private DNS auto-restore enabled"
+                )
+            } else {
+                _toastEvents.tryEmit("Silent Private DNS auto-restore paused")
+            }
         }
     }
 

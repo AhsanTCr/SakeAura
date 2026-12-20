@@ -115,6 +115,7 @@ import com.example.data.StorageUsageBreakdown
 import com.example.data.TabsFilter
 import com.example.shield.DeviceProtectionStatus
 import com.example.shield.DnsBlockedLogEntry
+import com.example.shield.PrivateDnsRestoreStats
 import com.example.shield.SearchEngine
 import com.example.shield.SheildlenzPolicyBridge
 import com.example.shield.StrictDnsProvider
@@ -1843,6 +1844,8 @@ fun SettingsSheet(
     onSelectDnsProvider: (StrictDnsProvider) -> Unit,
     onToggleDnsVpn: (Boolean) -> Unit,
     onToggleDnsAutoStart: (Boolean) -> Unit,
+    privateDnsRestoreStats: PrivateDnsRestoreStats,
+    onTogglePrivateDnsAutoRestore: (Boolean) -> Unit,
     onClearDnsBlockedLogs: () -> Unit,
     onApplyStrictPolicies: () -> Unit,
     onActivateDeviceAdmin: () -> Unit,
@@ -1953,6 +1956,8 @@ fun SettingsSheet(
                     onSelectDnsProvider = onSelectDnsProvider,
                     onToggleDnsVpn = onToggleDnsVpn,
                     onToggleDnsAutoStart = onToggleDnsAutoStart,
+                    privateDnsRestoreStats = privateDnsRestoreStats,
+                    onTogglePrivateDnsAutoRestore = onTogglePrivateDnsAutoRestore,
                     onClearDnsBlockedLogs = onClearDnsBlockedLogs,
                     onApplyStrictPolicies = onApplyStrictPolicies,
                     onActivateDeviceAdmin = onActivateDeviceAdmin,

@@ -76,6 +76,7 @@ import com.example.shield.AntiTamperGuard
 import com.example.shield.DevicePolicyHelper
 import com.example.shield.DeviceProtectionStatus
 import com.example.shield.DnsBlockedLogEntry
+import com.example.shield.PrivateDnsRestoreStats
 import com.example.shield.StrictDnsProvider
 import kotlinx.coroutines.delay
 import java.text.DateFormat
@@ -103,6 +104,8 @@ fun DeviceProtectionSettingsCard(
     onSelectDnsProvider: (StrictDnsProvider) -> Unit,
     onToggleDnsVpn: (enable: Boolean) -> Unit,
     onToggleDnsAutoStart: (enable: Boolean) -> Unit,
+    privateDnsRestoreStats: PrivateDnsRestoreStats,
+    onTogglePrivateDnsAutoRestore: (enable: Boolean) -> Unit,
     onClearDnsBlockedLogs: () -> Unit,
     onApplyStrictPolicies: () -> Unit,
     onActivateDeviceAdmin: () -> Unit,
@@ -526,6 +529,47 @@ fun DeviceProtectionSettingsCard(
                         checked = preferences.dnsVpnAutoStartEnabled,
                         onCheckedChange = onToggleDnsAutoStart,
                         modifier = Modifier.testTag("dns_auto_start_switch")
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Silent Private DNS auto-restore",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium
+                        )
+                        val restoreNote = when {
+                            protectionStatus.isDeviceOwner ->
+                                "Locked by Device Owner • OS prevents changes."
+                            protectionStatus.canWriteSecureSettings && preferences.privateDnsAutoRestoreEnabled -> {
+                                val countSuffix = if (privateDnsRestoreStats.restoreCount > 0) {
+                                    val timeStr = timeFormatter.format(Date(privateDnsRestoreStats.lastRestoredAtMillis))
+                                    " • Restored ${privateDnsRestoreStats.restoreCount}× ($timeStr)"
+                                } else ""
+                                "Active • restores silently if turned off$countSuffix"
+                            }
+                            protectionStatus.canWriteSecureSettings ->
+                                "Paused — turn on to auto-restore Private DNS."
+                            else ->
+                                "Needs WRITE_SECURE_SETTINGS or Device Owner via ADB."
+                        }
+                        Text(
+                            text = restoreNote,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = preferences.privateDnsAutoRestoreEnabled,
+                        onCheckedChange = onTogglePrivateDnsAutoRestore,
+                        modifier = Modifier.testTag("private_dns_auto_restore_switch")
                     )
                 }
 

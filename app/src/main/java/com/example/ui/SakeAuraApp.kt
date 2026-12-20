@@ -156,6 +156,7 @@ import com.example.browser.PinVerificationResult
 import android.net.VpnService
 import com.example.shield.AntiTamperGuard
 import com.example.shield.DevicePolicyHelper
+import com.example.shield.PrivateDnsWatchdog
 import com.example.shield.SakeAuraDnsVpnService
 import com.example.shield.SearchEngine
 import com.example.updater.UpdateState
@@ -183,6 +184,7 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
     val contentPermRequest by viewModel.contentPermissionRequest.collectAsStateWithLifecycle()
     val deviceProtectionStatus by viewModel.deviceProtectionStatus.collectAsStateWithLifecycle()
     val pendingApkGate by viewModel.pendingApkGate.collectAsStateWithLifecycle()
+    val privateDnsRestoreStats by PrivateDnsWatchdog.restoreStats.collectAsStateWithLifecycle()
     val liveDnsBlockedLogs by SakeAuraDnsVpnService.recentBlockedLogs.collectAsStateWithLifecycle()
     val effectiveDnsBlockedLogs = remember(liveDnsBlockedLogs, preferences.dnsBlockedLogs) {
         if (liveDnsBlockedLogs.isNotEmpty()) liveDnsBlockedLogs else preferences.dnsBlockedLogs
@@ -975,6 +977,16 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
                 } else {
                     runWithAntiTamperPin("Enter your PIN to disable DNS shield auto-start on boot.") {
                         viewModel.setDnsVpnAutoStartEnabled(false)
+                    }
+                }
+            },
+            privateDnsRestoreStats = privateDnsRestoreStats,
+            onTogglePrivateDnsAutoRestore = { enable ->
+                if (enable) {
+                    viewModel.setPrivateDnsAutoRestoreEnabled(true)
+                } else {
+                    runWithAntiTamperPin("Enter your PIN to pause silent Private DNS auto-restore.") {
+                        viewModel.setPrivateDnsAutoRestoreEnabled(false)
                     }
                 }
             },

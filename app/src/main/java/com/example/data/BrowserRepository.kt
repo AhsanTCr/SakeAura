@@ -135,6 +135,7 @@ data class BrowserPreferences(
     val apkCooldownMinutes: Int = 5,
     val strictDnsProvider: StrictDnsProvider = StrictDnsProvider.CLEANBROWSING_ADULT,
     val dnsVpnAutoStartEnabled: Boolean = false,
+    val privateDnsAutoRestoreEnabled: Boolean = true,
     val dnsBlockedLogs: List<DnsBlockedLogEntry> = emptyList(),
     val apkScanLogs: List<ApkScanLogEntry> = emptyList(),
     val blockedThreatCount: Int = 0,
@@ -184,6 +185,7 @@ class BrowserRepository(private val context: Context) {
         val APK_COOLDOWN_MINUTES = intPreferencesKey("apk_cooldown_minutes")
         val STRICT_DNS_PROVIDER = stringPreferencesKey("strict_dns_provider")
         val DNS_VPN_AUTO_START = booleanPreferencesKey("dns_vpn_auto_start")
+        val PRIVATE_DNS_AUTO_RESTORE = booleanPreferencesKey("private_dns_auto_restore")
         val DNS_BLOCKED_LOGS_JSON = stringPreferencesKey("dns_blocked_logs_json")
         val APK_SCAN_LOGS_JSON = stringPreferencesKey("apk_scan_logs_json")
         val BLOCKED_COUNT = intPreferencesKey("blocked_threat_count")
@@ -243,6 +245,7 @@ class BrowserRepository(private val context: Context) {
             apkCooldownMinutes = apkCooldownMinutes,
             strictDnsProvider = dnsProvider,
             dnsVpnAutoStartEnabled = prefs[Keys.DNS_VPN_AUTO_START] ?: false,
+            privateDnsAutoRestoreEnabled = prefs[Keys.PRIVATE_DNS_AUTO_RESTORE] ?: true,
             dnsBlockedLogs = dnsBlockedLogs,
             apkScanLogs = apkScanLogs,
             blockedThreatCount = prefs[Keys.BLOCKED_COUNT] ?: 0,
@@ -500,6 +503,11 @@ class BrowserRepository(private val context: Context) {
     suspend fun setDnsVpnAutoStartEnabled(enabled: Boolean) {
         DnsBootPrefs.setAutoStart(context, enabled)
         context.sakeAuraPrefs.edit { it[Keys.DNS_VPN_AUTO_START] = enabled }
+    }
+
+    suspend fun setPrivateDnsAutoRestoreEnabled(enabled: Boolean) {
+        DnsBootPrefs.setPrivateDnsAutoRestore(context, enabled)
+        context.sakeAuraPrefs.edit { it[Keys.PRIVATE_DNS_AUTO_RESTORE] = enabled }
     }
 
     suspend fun saveDnsBlockedLogs(entries: List<DnsBlockedLogEntry>) {
