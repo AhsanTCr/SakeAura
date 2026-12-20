@@ -64,6 +64,7 @@ class BrowserDownloader(
     fun retryDownload(
         download: DownloadEntity,
         extraBlockedDomains: Set<String> = emptySet(),
+        onBlocked: () -> Unit = {},
         onStarted: (String) -> Unit,
         onCompleted: (fileName: String, success: Boolean, errorMsg: String?) -> Unit = { _, _, _ -> }
     ) {
@@ -72,15 +73,21 @@ class BrowserDownloader(
             onCompleted(download.fileName, false, "Source URL unavailable.")
             return
         }
+        val mime = download.mimeType.ifBlank { inferMimeFromUrl(url) }
+        val fileName = download.fileName.ifBlank { deriveFileName(url, "", mime) }
+        if (ProxyAndSafetyDetector.isBlockedInstallerDownload(url, fileName, mime)) {
+            onBlocked()
+            onCompleted("Blocked", false, BLOCKED_INSTALLER_MESSAGE)
+            return
+        }
         if (!url.startsWith("data:", ignoreCase = true) &&
             ProxyAndSafetyDetector.evaluateUrl(url, extraBlockedDomains).isBlocked
         ) {
+            onBlocked()
             onCompleted("Blocked", false, "Unsafe download blocked by SakeAura shield.")
             return
         }
 
-        val mime = download.mimeType.ifBlank { inferMimeFromUrl(url) }
-        val fileName = download.fileName.ifBlank { deriveFileName(url, "", mime) }
         onStarted(fileName)
 
         scope.launch(Dispatchers.IO) {
@@ -92,6 +99,7 @@ class BrowserDownloader(
                 contentLength = -1L,
                 pageReferer = null,
                 initialStream = null,
+                onBlocked = onBlocked,
                 onCompleted = onCompleted
             )
         }
@@ -101,17 +109,11 @@ class BrowserDownloader(
         response: WebResponse,
         pageReferer: String? = null,
         extraBlockedDomains: Set<String> = emptySet(),
+        onBlocked: () -> Unit = {},
         onStarted: (String) -> Unit,
         onCompleted: (fileName: String, success: Boolean, errorMsg: String?) -> Unit = { _, _, _ -> }
     ) {
         val url = response.uri
-        if (!url.startsWith("data:", ignoreCase = true) &&
-            ProxyAndSafetyDetector.evaluateUrl(url, extraBlockedDomains).isBlocked
-        ) {
-            onCompleted("Blocked", false, "Unsafe download blocked by SakeAura shield.")
-            return
-        }
-
         val contentType = response.headers["content-type"]
             ?: response.headers["Content-Type"]
             ?: inferMimeFromUrl(url)
@@ -119,6 +121,20 @@ class BrowserDownloader(
             ?: response.headers["Content-Disposition"]
             ?: ""
         val fileName = deriveFileName(url, disposition, contentType)
+
+        if (ProxyAndSafetyDetector.isBlockedInstallerDownload(url, fileName, contentType)) {
+            onBlocked()
+            onCompleted("Blocked", false, BLOCKED_INSTALLER_MESSAGE)
+            return
+        }
+        if (!url.startsWith("data:", ignoreCase = true) &&
+            ProxyAndSafetyDetector.evaluateUrl(url, extraBlockedDomains).isBlocked
+        ) {
+            onBlocked()
+            onCompleted("Blocked", false, "Unsafe download blocked by SakeAura shield.")
+            return
+        }
+
         val contentLength = (response.headers["content-length"] ?: response.headers["Content-Length"])
             ?.toLongOrNull() ?: -1L
 
@@ -132,6 +148,7 @@ class BrowserDownloader(
                 contentLength = contentLength,
                 pageReferer = pageReferer,
                 initialStream = response.body,
+                onBlocked = onBlocked,
                 onCompleted = onCompleted
             )
         }
@@ -142,20 +159,28 @@ class BrowserDownloader(
         mimeTypeHint: String? = null,
         pageReferer: String? = null,
         extraBlockedDomains: Set<String> = emptySet(),
+        onBlocked: () -> Unit = {},
         onStarted: (String) -> Unit,
         onCompleted: (fileName: String, success: Boolean, errorMsg: String?) -> Unit = { _, _, _ -> }
     ) {
         val trimmed = url.trim()
         if (trimmed.isBlank()) return
+        val mimeType = mimeTypeHint?.takeIf { it.isNotBlank() } ?: inferMimeFromUrl(trimmed)
+        val fileName = deriveFileName(trimmed, "", mimeType)
+
+        if (ProxyAndSafetyDetector.isBlockedInstallerDownload(trimmed, fileName, mimeType)) {
+            onBlocked()
+            onCompleted("Blocked", false, BLOCKED_INSTALLER_MESSAGE)
+            return
+        }
         if (!trimmed.startsWith("data:", ignoreCase = true) &&
             ProxyAndSafetyDetector.evaluateUrl(trimmed, extraBlockedDomains).isBlocked
         ) {
+            onBlocked()
             onCompleted("Blocked", false, "Unsafe download blocked by SakeAura shield.")
             return
         }
 
-        val mimeType = mimeTypeHint?.takeIf { it.isNotBlank() } ?: inferMimeFromUrl(trimmed)
-        val fileName = deriveFileName(trimmed, "", mimeType)
         onStarted(fileName)
 
         scope.launch(Dispatchers.IO) {
@@ -166,6 +191,7 @@ class BrowserDownloader(
                 contentLength = -1L,
                 pageReferer = pageReferer,
                 initialStream = null,
+                onBlocked = onBlocked,
                 onCompleted = onCompleted
             )
         }
@@ -206,6 +232,7 @@ class BrowserDownloader(
         contentLength: Long,
         pageReferer: String?,
         initialStream: InputStream?,
+        onBlocked: () -> Unit = {},
         onCompleted: (String, Boolean, String?) -> Unit
     ) {
         val target = createDownloadTarget(fileName, contentType)
@@ -269,21 +296,27 @@ class BrowserDownloader(
                                     .substringBefore(';')
                                     .trim()
                                     .ifBlank { contentType }
-                                val authedResult = runCatching {
-                                    copyStreamToTarget(
-                                        input = ByteArrayInputStream(authed.bytes),
-                                        target = target,
-                                        recordId = recordId,
-                                        totalBytes = authed.bytes.size.toLong(),
-                                        mimeType = resolvedMime
-                                    )
-                                }
-                                if (authedResult.exceptionOrNull() is CancellationException) {
-                                    throw authedResult.exceptionOrNull()!!
-                                }
-                                succeeded = authedResult.isSuccess
-                                if (!succeeded) {
-                                    errorMsg = authedResult.exceptionOrNull()?.message ?: errorMsg
+                                if (ProxyAndSafetyDetector.isBlockedInstallerDownload(url, fileName, resolvedMime)) {
+                                    onBlocked()
+                                    errorMsg = BLOCKED_INSTALLER_MESSAGE
+                                    blockedByAuth = true
+                                } else {
+                                    val authedResult = runCatching {
+                                        copyStreamToTarget(
+                                            input = ByteArrayInputStream(authed.bytes),
+                                            target = target,
+                                            recordId = recordId,
+                                            totalBytes = authed.bytes.size.toLong(),
+                                            mimeType = resolvedMime
+                                        )
+                                    }
+                                    if (authedResult.exceptionOrNull() is CancellationException) {
+                                        throw authedResult.exceptionOrNull()!!
+                                    }
+                                    succeeded = authedResult.isSuccess
+                                    if (!succeeded) {
+                                        errorMsg = authedResult.exceptionOrNull()?.message ?: errorMsg
+                                    }
                                 }
                             } else if (authed.status == 401 || authed.status == 403) {
                                 blockedByAuth = true
@@ -301,7 +334,8 @@ class BrowserDownloader(
                                 target = target,
                                 recordId = recordId,
                                 pageReferer = pageReferer,
-                                fallbackMimeType = contentType
+                                fallbackMimeType = contentType,
+                                onBlocked = onBlocked
                             )
                         }
                         if (httpResult.exceptionOrNull() is CancellationException) throw httpResult.exceptionOrNull()!!
@@ -337,7 +371,8 @@ class BrowserDownloader(
         target: DownloadTarget,
         recordId: Long,
         pageReferer: String?,
-        fallbackMimeType: String
+        fallbackMimeType: String,
+        onBlocked: () -> Unit = {}
     ) {
         val reqBuilder = Request.Builder()
             .url(url)
@@ -355,12 +390,20 @@ class BrowserDownloader(
         call.execute().use { resp ->
             if (cancelledIds.contains(recordId)) throw CancellationException("Download cancelled")
             if (!resp.isSuccessful) error("HTTP ${resp.code}")
+            val finalUrl = resp.request.url.toString()
             val body = resp.body ?: error("Empty download body")
             val total = body.contentLength()
             val resolvedMime = resp.header("Content-Type")
                 ?.substringBefore(';')
                 ?.takeIf { it.isNotBlank() }
                 ?: fallbackMimeType
+            val resolvedDisposition = resp.header("Content-Disposition").orEmpty()
+            val resolvedFileName = deriveFileName(finalUrl, resolvedDisposition, resolvedMime)
+
+            if (ProxyAndSafetyDetector.isBlockedInstallerDownload(finalUrl, resolvedFileName, resolvedMime)) {
+                onBlocked()
+                error(BLOCKED_INSTALLER_MESSAGE)
+            }
 
             copyStreamToTarget(
                 input = body.byteStream(),
@@ -502,6 +545,9 @@ class BrowserDownloader(
 
     fun openDownloadedFile(download: DownloadEntity): Result<Unit> = runCatching {
         val mime = download.mimeType.substringBefore(';').ifBlank { "*/*" }
+        if (ProxyAndSafetyDetector.isBlockedInstallerDownload(download.sourceUrl, download.fileName, mime)) {
+            error(BLOCKED_INSTALLER_MESSAGE)
+        }
         val uri: Uri = if (download.localPath.startsWith("content://")) {
             Uri.parse(download.localPath)
         } else {
@@ -606,5 +652,10 @@ class BrowserDownloader(
                 FileOutputStream(requireNotNull(file))
             }
         }
+    }
+
+    companion object {
+        const val BLOCKED_INSTALLER_MESSAGE =
+            "Blocked: installing apps or other browsers is disabled in SakeAura."
     }
 }

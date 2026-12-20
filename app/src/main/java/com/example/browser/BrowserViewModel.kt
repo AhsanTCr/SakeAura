@@ -23,15 +23,23 @@ import com.example.data.AppThemeMode
 import com.example.data.OfflineSiteManager
 import com.example.data.ReaderTheme
 import com.example.data.SavedOfflinePage
+import com.example.data.SafeApkQuarantineManager
 import com.example.data.SpeedProfile
 import com.example.data.StorageUsageBreakdown
 import com.example.data.TabsFilter
 import com.example.engine.GeckoEngineProvider
+import com.example.shield.AntiTamperGuard
+import com.example.shield.ApkInspectionResult
+import com.example.shield.ApkSafetyInspector
 import com.example.shield.BlockCategory
+import com.example.shield.DevicePolicyHelper
+import com.example.shield.DeviceProtectionStatus
 import com.example.shield.ProxyAndSafetyDetector
 import com.example.shield.SafeSearchEnforcer
+import com.example.shield.SakeAuraDnsVpnService
 import com.example.shield.SearchEngine
 import com.example.shield.SheildlenzPolicyBridge
+import com.example.shield.StrictDnsProvider
 import com.example.ui.ActivePdfDocument
 import com.example.updater.GitHubSelfUpdater
 import com.example.updater.ReleaseMetadata
@@ -142,6 +150,15 @@ data class OfflinePagesSheetState(
     val pages: List<SavedOfflinePage>
 )
 
+sealed class PendingApkGateState {
+    data class Inspecting(val fileName: String, val sourceUrl: String) : PendingApkGateState()
+    data class SafeReady(
+        val safe: ApkInspectionResult.Safe,
+        val detectedAtMillis: Long = System.currentTimeMillis()
+    ) : PendingApkGateState()
+    data class Rejected(val rejected: ApkInspectionResult.Rejected) : PendingApkGateState()
+}
+
 class BrowserViewModel(application: Application) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
@@ -216,6 +233,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val _storageBreakdown = MutableStateFlow(StorageUsageBreakdown())
     val storageBreakdown: StateFlow<StorageUsageBreakdown> = _storageBreakdown.asStateFlow()
 
+    private val _deviceProtectionStatus = MutableStateFlow(DeviceProtectionStatus())
+    val deviceProtectionStatus: StateFlow<DeviceProtectionStatus> = _deviceProtectionStatus.asStateFlow()
+
+    private val _pendingApkGate = MutableStateFlow<PendingApkGateState?>(null)
+    val pendingApkGate: StateFlow<PendingApkGateState?> = _pendingApkGate.asStateFlow()
+
     @Volatile
     var hasLoadedPreferences: Boolean = false
         private set
@@ -289,6 +312,18 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             repository.offlineSites.collect { sites ->
                 val savedCount = sites.count { it.localHtmlPath.isNotBlank() && it.sizeBytes > 0L }
                 _storageBreakdown.value = offlineManager.computeStorageBreakdown(savedCount)
+            }
+        }
+
+        viewModelScope.launch {
+            SakeAuraDnsVpnService.isRunning.collect { refreshDeviceProtectionStatus() }
+        }
+        viewModelScope.launch {
+            SakeAuraDnsVpnService.blockedQueriesCount.collect { refreshDeviceProtectionStatus() }
+        }
+        viewModelScope.launch {
+            repository.preferences.collect { prefs ->
+                _deviceProtectionStatus.value = DevicePolicyHelper.readStatus(appContext, prefs.strictDnsProvider)
             }
         }
 
@@ -539,23 +574,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             rawInput = rawInput,
             engine = engine
         )
-        loadUrlInTab(active.id, destination)
-    }
-
-    fun openQrPayload(rawPayload: String) {
-        val clean = rawPayload.trim()
-        if (clean.isBlank()) return
-        val active = _uiState.value.activeTab ?: return
-        val destination = SafeSearchEnforcer.buildOmniboxDestination(
-            rawInput = clean,
-            engine = preferences.value.searchEngine
-        )
-        val check = ProxyAndSafetyDetector.evaluateUrl(destination, syncedCompanionDomains)
-        if (check.isBlocked) {
-            _toastEvents.tryEmit("Blocked unsafe QR destination")
-            return
-        }
-        _uiState.update { it.copy(isOmniboxFocused = false) }
         loadUrlInTab(active.id, destination)
     }
 
@@ -1690,11 +1708,24 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun downloadDirectUrl(url: String, mimeTypeHint: String? = null) {
         val activeUrl = _uiState.value.activeTab?.url
+        val guessedName = runCatching { Uri.parse(url).lastPathSegment?.substringAfterLast('/') }.getOrNull().orEmpty()
+        if (isEligibleForSafeApkGate(url, guessedName, mimeTypeHint.orEmpty())) {
+            routeCandidateApkThroughGate(
+                url = url,
+                fileName = guessedName.ifBlank { "candidate.apk" },
+                initialStream = null,
+                pageReferer = activeUrl
+            )
+            return
+        }
         downloader.downloadUrl(
             url = url,
             mimeTypeHint = mimeTypeHint,
             pageReferer = activeUrl,
             extraBlockedDomains = syncedCompanionDomains,
+            onBlocked = {
+                viewModelScope.launch { repository.incrementBlockedThreatCount() }
+            },
             onStarted = { fileName ->
                 _toastEvents.tryEmit("Downloading $fileName to Downloads/SakeAura")
             },
@@ -1747,6 +1778,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         downloader.retryDownload(
             download = download,
             extraBlockedDomains = syncedCompanionDomains,
+            onBlocked = {
+                viewModelScope.launch { repository.incrementBlockedThreatCount() }
+            },
             onStarted = { fileName ->
                 _toastEvents.tryEmit("Retrying $fileName…")
             },
@@ -1895,6 +1929,173 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             repository.removeCustomAllowlistDomain(domain)
             _toastEvents.tryEmit("Removed $domain from allowlist")
         }
+    }
+
+    fun setAntiTamperPin(pin: String): Boolean {
+        if (!AntiTamperGuard.isValidNewPin(pin)) {
+            _toastEvents.tryEmit("PIN must be 4–12 digits")
+            return false
+        }
+        val hashed = AntiTamperGuard.hashPin(pin)
+        viewModelScope.launch {
+            repository.setAntiTamperPinHash(hashed)
+            _toastEvents.tryEmit("Anti-tamper PIN saved")
+        }
+        return true
+    }
+
+    fun verifyAntiTamperPin(pin: String): Boolean {
+        val stored = preferences.value.antiTamperPinHash
+        return stored.isNotBlank() && AntiTamperGuard.verifyPin(pin, stored)
+    }
+
+    fun removeAntiTamperPin() {
+        viewModelScope.launch {
+            repository.setAntiTamperPinHash("")
+            _toastEvents.tryEmit("Anti-tamper PIN removed")
+        }
+    }
+
+    fun addSafeApkAllowlistDomain(raw: String) {
+        viewModelScope.launch {
+            val normalized = repository.addSafeApkAllowlistDomain(raw)
+            if (normalized == null) {
+                _toastEvents.tryEmit("Enter a valid domain like github.com")
+            } else if (ProxyAndSafetyDetector.isHardBlockedInstallerSource("https://$normalized/")) {
+                repository.removeSafeApkAllowlistDomain(normalized)
+                _toastEvents.tryEmit("Mirror stores & browser sites cannot be allowlisted")
+            } else {
+                _toastEvents.tryEmit("Added $normalized to Safe APK sources")
+            }
+        }
+    }
+
+    fun removeSafeApkAllowlistDomain(domain: String) {
+        viewModelScope.launch {
+            repository.removeSafeApkAllowlistDomain(domain)
+            _toastEvents.tryEmit("Removed $domain from Safe APK sources")
+        }
+    }
+
+    fun setApkCooldownMinutes(minutes: Int) {
+        viewModelScope.launch {
+            repository.setApkCooldownMinutes(minutes)
+            _toastEvents.tryEmit(
+                if (minutes <= 0) "Cooling-off timer turned off"
+                else "Safe APK cooling-off set to ${minutes}m"
+            )
+        }
+    }
+
+    fun refreshDeviceProtectionStatus() {
+        _deviceProtectionStatus.value = DevicePolicyHelper.readStatus(
+            appContext,
+            preferences.value.strictDnsProvider
+        )
+    }
+
+    fun setStrictDnsProvider(provider: StrictDnsProvider) {
+        viewModelScope.launch {
+            repository.setStrictDnsProvider(provider)
+            if (SakeAuraDnsVpnService.isRunning.value) {
+                SakeAuraDnsVpnService.start(appContext, provider)
+            }
+            val msg = DevicePolicyHelper.enforceStrictPoliciesIfPermitted(appContext, provider)
+            refreshDeviceProtectionStatus()
+            _toastEvents.tryEmit(msg ?: "DNS filter set to ${provider.displayName}")
+        }
+    }
+
+    fun onDnsVpnConsentResult(granted: Boolean) {
+        if (granted) {
+            SakeAuraDnsVpnService.start(appContext, preferences.value.strictDnsProvider)
+            _toastEvents.tryEmit("Device-wide DNS shield started")
+        } else {
+            _toastEvents.tryEmit("VPN permission denied — DNS shield not started")
+        }
+        refreshDeviceProtectionStatus()
+    }
+
+    fun stopDnsVpn() {
+        SakeAuraDnsVpnService.stop(appContext)
+        _toastEvents.tryEmit("Device-wide DNS shield stopped")
+        refreshDeviceProtectionStatus()
+    }
+
+    fun applyStrictDevicePolicies() {
+        val result = DevicePolicyHelper.enforceStrictPoliciesIfPermitted(
+            appContext,
+            preferences.value.strictDnsProvider
+        )
+        refreshDeviceProtectionStatus()
+        _toastEvents.tryEmit(
+            result ?: "Grant Device Owner or WRITE_SECURE_SETTINGS via ADB for OS-level locks"
+        )
+    }
+
+    private fun isEligibleForSafeApkGate(
+        url: String,
+        fileName: String = "",
+        contentType: String = ""
+    ): Boolean {
+        if (ProxyAndSafetyDetector.isHardBlockedInstallerSource(url, fileName)) return false
+        if (!ProxyAndSafetyDetector.isStandaloneApkUrl(url, fileName, contentType)) return false
+        val host = runCatching { Uri.parse(url).host }.getOrNull().orEmpty()
+        val prefs = preferences.value
+        return prefs.isAntiTamperPinEnabled ||
+            ProxyAndSafetyDetector.hostMatchesRule(host, prefs.safeApkAllowlistDomains)
+    }
+
+    fun routeCandidateApkThroughGate(
+        url: String,
+        fileName: String,
+        initialStream: java.io.InputStream?,
+        pageReferer: String?
+    ) {
+        val cleanName = fileName.ifBlank { "candidate.apk" }
+        _pendingApkGate.value = PendingApkGateState.Inspecting(cleanName, url)
+        viewModelScope.launch {
+            when (val result = SafeApkQuarantineManager.downloadAndInspectApk(
+                context = appContext,
+                url = url,
+                displayName = cleanName,
+                initialStream = initialStream,
+                pageReferer = pageReferer
+            )) {
+                is ApkInspectionResult.Safe -> {
+                    _pendingApkGate.value = PendingApkGateState.SafeReady(
+                        safe = result,
+                        detectedAtMillis = System.currentTimeMillis()
+                    )
+                }
+                is ApkInspectionResult.Rejected -> {
+                    repository.incrementBlockedThreatCount()
+                    _pendingApkGate.value = PendingApkGateState.Rejected(result)
+                }
+            }
+        }
+    }
+
+    fun approveAndReleasePendingApk() {
+        val current = _pendingApkGate.value as? PendingApkGateState.SafeReady ?: return
+        _pendingApkGate.value = null
+        viewModelScope.launch {
+            SafeApkQuarantineManager.releaseVerifiedApkToDownloadsAndPrompt(appContext, current.safe)
+                .onSuccess { releasedName ->
+                    _toastEvents.tryEmit("Verified APK ready to install: $releasedName")
+                }
+                .onFailure { err ->
+                    _toastEvents.tryEmit(err.message ?: "Unable to release verified APK")
+                }
+        }
+    }
+
+    fun dismissPendingApkGate() {
+        val current = _pendingApkGate.value
+        if (current is PendingApkGateState.SafeReady) {
+            ApkSafetyInspector.safeDelete(java.io.File(current.safe.filePath))
+        }
+        _pendingApkGate.value = null
     }
 
     fun markActiveSiteAsSignedIn() {
@@ -2143,6 +2344,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val notice = when (category) {
             BlockCategory.HIDDEN_PROXY -> "Hidden proxy blocked & tab closed"
             BlockCategory.DOH_BYPASS -> "DNS bypass blocked & tab closed"
+            BlockCategory.APP_INSTALLER_BYPASS -> "App / browser installer blocked & tab closed"
             BlockCategory.ADULT_CONTENT, BlockCategory.GAMBLING -> "Restricted site blocked & tab closed"
             BlockCategory.CUSTOM_RULE -> "Custom blocklist domain blocked & tab closed"
         }
@@ -2167,6 +2369,17 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 session: GeckoSession,
                 request: GeckoSession.NavigationDelegate.LoadRequest
             ): GeckoResult<AllowOrDeny> {
+                val guessedName = runCatching { Uri.parse(request.uri).lastPathSegment?.substringAfterLast('/') }
+                    .getOrNull().orEmpty()
+                if (isEligibleForSafeApkGate(request.uri, guessedName)) {
+                    routeCandidateApkThroughGate(
+                        url = request.uri,
+                        fileName = guessedName.ifBlank { "candidate.apk" },
+                        initialStream = null,
+                        pageReferer = _uiState.value.tabs.firstOrNull { it.id == tab.id }?.url
+                    )
+                    return GeckoResult.fromValue(AllowOrDeny.DENY)
+                }
                 val check = ProxyAndSafetyDetector.evaluateUrl(request.uri, syncedCompanionDomains)
                 if (check.isBlocked) {
                     closeProxyTabSilently(tab.id, check.category ?: BlockCategory.HIDDEN_PROXY)
@@ -2321,16 +2534,42 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
             override fun onExternalResponse(session: GeckoSession, response: WebResponse) {
                 val activeUrl = _uiState.value.tabs.firstOrNull { it.id == tab.id }?.url
+                val respUrl = response.uri
+                val contentType = response.headers["content-type"]
+                    ?: response.headers["Content-Type"]
+                    ?: ""
+                val disposition = response.headers["content-disposition"]
+                    ?: response.headers["Content-Disposition"]
+                    ?: ""
+                val fileName = disposition
+                    .substringAfter("filename=", "")
+                    .substringBefore(';')
+                    .trim('"', ' ')
+                    .ifBlank {
+                        runCatching { Uri.parse(respUrl).lastPathSegment?.substringAfterLast('/') }.getOrNull().orEmpty()
+                    }
+                if (isEligibleForSafeApkGate(respUrl, fileName, contentType)) {
+                    routeCandidateApkThroughGate(
+                        url = respUrl,
+                        fileName = fileName.ifBlank { "candidate.apk" },
+                        initialStream = response.body,
+                        pageReferer = activeUrl
+                    )
+                    return
+                }
                 downloader.enqueueExternalResponse(
                     response = response,
                     pageReferer = activeUrl,
                     extraBlockedDomains = syncedCompanionDomains,
-                    onStarted = { fileName ->
-                        _toastEvents.tryEmit("Downloading $fileName to Downloads/SakeAura")
+                    onBlocked = {
+                        viewModelScope.launch { repository.incrementBlockedThreatCount() }
                     },
-                    onCompleted = { fileName, success, err ->
+                    onStarted = { startedFileName ->
+                        _toastEvents.tryEmit("Downloading $startedFileName to Downloads/SakeAura")
+                    },
+                    onCompleted = { doneFileName, success, err ->
                         _toastEvents.tryEmit(
-                            if (success) "Downloaded: $fileName" else (err ?: "Download failed: $fileName")
+                            if (success) "Downloaded: $doneFileName" else (err ?: "Download failed: $doneFileName")
                         )
                     }
                 )

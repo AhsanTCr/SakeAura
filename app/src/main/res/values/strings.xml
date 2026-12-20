@@ -31,7 +31,7 @@
     <string name="cd_download_site_offline">Save site offline</string>
     <string name="cd_predownload_site">Pre-download site</string>
     <string name="cd_account_sync">Account and sync settings</string>
-    <string name="cd_scan_qr">Scan QR code</string>
     <string name="sign_in_with_google">Sign in with Google</string>
     <string name="offline_bundle_url_hint">https://example.com</string>
+    <string name="device_admin_description">Protects SakeAura safety settings against accidental or impulsive removal.</string>
 </resources>

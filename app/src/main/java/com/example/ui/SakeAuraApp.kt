@@ -17,8 +17,6 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -70,7 +68,6 @@ import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.OpenInFull
-import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
@@ -78,6 +75,8 @@ import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ChevronLeft
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.PrivacyTip
@@ -109,7 +108,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -117,18 +115,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -160,6 +152,9 @@ import com.example.data.SignedInSiteRecord
 import com.example.data.readBootBottomAddressBar
 import com.example.data.readBootLockIncognito
 import com.example.data.readBootThemeMode
+import android.net.VpnService
+import com.example.shield.AntiTamperGuard
+import com.example.shield.DevicePolicyHelper
 import com.example.shield.SearchEngine
 import com.example.updater.UpdateState
 import kotlinx.coroutines.launch
@@ -184,12 +179,17 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
     val storageBreakdown by viewModel.storageBreakdown.collectAsStateWithLifecycle()
     val androidPermRequest by viewModel.androidPermissionRequest.collectAsStateWithLifecycle()
     val contentPermRequest by viewModel.contentPermissionRequest.collectAsStateWithLifecycle()
+    val deviceProtectionStatus by viewModel.deviceProtectionStatus.collectAsStateWithLifecycle()
+    val pendingApkGate by viewModel.pendingApkGate.collectAsStateWithLifecycle()
 
     var activeSheet by remember { mutableStateOf(ActiveSheet.NONE) }
     var showAddShortcutDialog by remember { mutableStateOf(false) }
-    var showQrScanner by remember { mutableStateOf(false) }
     var editingShortcut by remember { mutableStateOf<BookmarkEntity?>(null) }
     var pendingAuthPurpose by remember { mutableStateOf<String?>(null) }
+    var pinDialogMode by remember { mutableStateOf<PinDialogMode?>(null) }
+    var pinDialogReason by remember { mutableStateOf("") }
+    var pinDialogError by remember { mutableStateOf<String?>(null) }
+    var pendingPinCallback by remember { mutableStateOf<((String) -> Unit)?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
     val uiScope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
@@ -197,10 +197,10 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
     val view = LocalView.current
     val systemDark = isSystemInDarkTheme()
     val bootTheme = remember { readBootThemeMode(context.applicationContext) }
-    val bootBottomBar = remember { readBootBottomAddressBar(context.applicationContext) }
+    val bootTopSearchBar = remember { readBootBottomAddressBar(context.applicationContext) }
     val bootLockIncognito = remember { readBootLockIncognito(context.applicationContext) }
     val resolvedTheme = if (viewModel.hasLoadedPreferences) preferences.themeMode else bootTheme
-    val useBottomAddressBar = if (viewModel.hasLoadedPreferences) preferences.bottomAddressBar else bootBottomBar
+    val dockAddressAtTop = if (viewModel.hasLoadedPreferences) preferences.bottomAddressBar else bootTopSearchBar
     val useLockIncognito = if (viewModel.hasLoadedPreferences) preferences.lockIncognitoTabs else bootLockIncognito
     val isDarkTheme = when (resolvedTheme) {
         AppThemeMode.SYSTEM -> systemDark
@@ -318,6 +318,51 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
         contract = ActivityResultContracts.RequestPermission()
     ) { _ -> }
 
+    val dnsVpnConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        viewModel.onDnsVpnConsentResult(res.resultCode == Activity.RESULT_OK)
+    }
+
+    val deviceAdminLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { _ ->
+        viewModel.refreshDeviceProtectionStatus()
+    }
+
+    val openPinSetup: () -> Unit = {
+        pinDialogMode = PinDialogMode.SETUP
+        pinDialogReason = "Choose a 4–12 digit PIN to protect Safe APK unlocks, domain rules, and DNS controls."
+        pinDialogError = null
+        pendingPinCallback = { newPin ->
+            if (AntiTamperGuard.isValidNewPin(newPin) && viewModel.setAntiTamperPin(newPin)) {
+                pinDialogMode = null
+                pendingPinCallback = null
+            } else {
+                pinDialogError = "PIN must be 4–12 digits"
+            }
+        }
+    }
+
+    val runWithAntiTamperPin: (String, () -> Unit) -> Unit = { reason, action ->
+        if (!preferences.isAntiTamperPinEnabled) {
+            action()
+        } else {
+            pinDialogMode = PinDialogMode.VERIFY
+            pinDialogReason = reason
+            pinDialogError = null
+            pendingPinCallback = { entered ->
+                if (viewModel.verifyAntiTamperPin(entered)) {
+                    pinDialogMode = null
+                    pendingPinCallback = null
+                    action()
+                } else {
+                    pinDialogError = "Incorrect PIN"
+                }
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             val granted = ContextCompat.checkSelfPermission(
@@ -406,36 +451,20 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
 
     val isIncognitoLockedOverlay = activeTab?.isIncognito == true && useLockIncognito && !isIncognitoUnlocked
 
-    val activeIndex = remember(uiState.tabs, uiState.activeTabId) {
-        uiState.tabs.indexOfFirst { it.id == uiState.activeTabId }.coerceAtLeast(0)
-    }
-    val prevTabTitle = remember(uiState.tabs, activeIndex) {
-        if (uiState.tabs.size > 1) {
-            val prev = uiState.tabs[(activeIndex - 1 + uiState.tabs.size) % uiState.tabs.size]
-            if (prev.isIncognito && useLockIncognito && !isIncognitoUnlocked) "Incognito Tab"
-            else prev.title.ifBlank { prev.url.ifBlank { "New Tab" } }
-        } else null
-    }
-    val nextTabTitle = remember(uiState.tabs, activeIndex) {
-        if (uiState.tabs.size > 1) {
-            val next = uiState.tabs[(activeIndex + 1) % uiState.tabs.size]
-            if (next.isIncognito && useLockIncognito && !isIncognitoUnlocked) "Incognito Tab"
-            else next.title.ifBlank { next.url.ifBlank { "New Tab" } }
-        } else null
-    }
+    val isOnSpeedDial = activeTab == null || activeTab.isSpeedDial
+    val isBookmarkedActive = activeTab != null && !activeTab.isSpeedDial && bookmarks.any { it.url == activeTab.url }
 
-    val omniboxContent: @Composable () -> Unit = {
-        OmniboxTopBar(
+    val omniboxFocusRequester = remember { FocusRequester() }
+    val addressCapsuleContent: @Composable () -> Unit = {
+        AddressCapsuleBar(
             activeTab = activeTab,
             tabCount = uiState.tabs.size,
-            prevTabTitle = prevTabTitle,
-            nextTabTitle = nextTabTitle,
-            accountState = accountState,
             omniboxInput = if (isIncognitoLockedOverlay) "Incognito Locked" else uiState.omniboxInput,
             isFocused = uiState.isOmniboxFocused && !isIncognitoLockedOverlay,
             isFindVisible = uiState.isFindBarVisible && !isIncognitoLockedOverlay,
             findQuery = uiState.findInPageQuery,
-            applyStatusBarsPadding = !useBottomAddressBar,
+            applyStatusBarsPadding = dockAddressAtTop,
+            focusRequester = omniboxFocusRequester,
             onSwitchTabByOffset = viewModel::switchToAdjacentTab,
             onInputChange = { next -> if (!isIncognitoLockedOverlay) viewModel.updateOmniboxInput(next) },
             onFocusChange = { focused -> if (!isIncognitoLockedOverlay) viewModel.setOmniboxFocused(focused) },
@@ -447,20 +476,13 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
                 focusManager.clearFocus()
                 viewModel.preDownloadAndOpen(uiState.omniboxInput)
             },
-            onSaveActiveSiteOffline = viewModel::downloadOrSyncActiveSite,
             onClear = { viewModel.updateOmniboxInput("") },
-            onReloadOrStop = viewModel::reloadOrStop,
             onShieldClick = {
                 activeSheet = if (!isIncognitoLockedOverlay && activeTab != null && !activeTab.isSpeedDial) {
                     ActiveSheet.SITE_INFO
                 } else {
                     ActiveSheet.SETTINGS
                 }
-            },
-            onAccountClick = { activeSheet = ActiveSheet.SETTINGS },
-            onOpenQrScanner = {
-                focusManager.clearFocus()
-                showQrScanner = true
             },
             onFindQueryChange = { q -> viewModel.updateFindQuery(q, findNext = true) },
             onFindPrev = { viewModel.updateFindQuery(uiState.findInPageQuery, findNext = false) },
@@ -476,27 +498,37 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
-            if (!isFullScreenActive && !useBottomAddressBar) {
-                omniboxContent()
+            if (!isFullScreenActive) {
+                when {
+                    dockAddressAtTop -> addressCapsuleContent()
+                    !isOnSpeedDial && !isIncognitoLockedOverlay -> PageMastheadBar(
+                        activeTab = activeTab,
+                        accountState = accountState,
+                        isBookmarked = isBookmarkedActive,
+                        onShieldClick = { activeSheet = ActiveSheet.SITE_INFO },
+                        onToggleBookmark = viewModel::toggleCurrentBookmark,
+                        onSaveActiveSiteOffline = viewModel::downloadOrSyncActiveSite,
+                        onReloadOrStop = viewModel::reloadOrStop,
+                        onAccountClick = { activeSheet = ActiveSheet.SETTINGS }
+                    )
+                    else -> Unit
+                }
             }
         },
         bottomBar = {
             if (!isFullScreenActive) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    if (useBottomAddressBar) {
-                        omniboxContent()
-                    }
-                    BrowserBottomBar(
-                        activeTab = activeTab,
-                        tabCount = uiState.tabs.size,
-                        onBack = viewModel::goBack,
-                        onForward = viewModel::goForward,
-                        onHome = viewModel::navigateHome,
-                        onOpenTabs = { activeSheet = ActiveSheet.TABS },
-                        onSwitchTabByOffset = viewModel::switchToAdjacentTab,
-                        onOpenMenu = { activeSheet = ActiveSheet.MENU }
-                    )
-                }
+                DockedCommandDeck(
+                    activeTab = activeTab,
+                    tabCount = uiState.tabs.size,
+                    showAddressCapsule = !dockAddressAtTop,
+                    addressCapsule = addressCapsuleContent,
+                    onBack = viewModel::goBack,
+                    onForward = viewModel::goForward,
+                    onHome = viewModel::navigateHome,
+                    onReloadOrStop = viewModel::reloadOrStop,
+                    onOpenTabs = { activeSheet = ActiveSheet.TABS },
+                    onOpenMenu = { activeSheet = ActiveSheet.MENU }
+                )
             }
         }
     ) { innerPadding ->
@@ -504,14 +536,18 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .then(if (!isFullScreenActive && useBottomAddressBar) Modifier.statusBarsPadding() else Modifier)
+                .then(
+                    if (!isFullScreenActive && !dockAddressAtTop && (isOnSpeedDial || isIncognitoLockedOverlay)) {
+                        Modifier.statusBarsPadding()
+                    } else Modifier
+                )
         ) {
             if (isIncognitoLockedOverlay) {
                 IncognitoLockOverlay(
                     onUnlockClick = { requestDeviceAuth("unlock_incognito") },
                     onOpenNormalTab = { viewModel.createTab(isIncognito = false, initialUrl = null, select = true) }
                 )
-            } else if (activeTab == null || activeTab.isSpeedDial) {
+            } else if (isOnSpeedDial) {
                 SpeedDialWorkspace(
                     activeTab = activeTab,
                     bookmarks = bookmarks,
@@ -519,7 +555,13 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
                     signedInSites = preferences.signedInSites,
                     blockedTrackerCount = preferences.blockedTrackerCount,
                     blockedThreatCount = preferences.blockedThreatCount,
+                    accountState = accountState,
                     updateState = updateState,
+                    onFocusSearch = {
+                        viewModel.updateOmniboxInput("")
+                        viewModel.setOmniboxFocused(true)
+                        runCatching { omniboxFocusRequester.requestFocus() }
+                    },
                     onAddShortcut = { showAddShortcutDialog = true },
                     onEditShortcut = { editingShortcut = it },
                     onOpenWebApp = { url, title -> viewModel.openWebApp(url, title) },
@@ -537,27 +579,12 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
                     onOpenSettings = { activeSheet = ActiveSheet.SETTINGS }
                 )
             } else {
-                val activeSession = viewModel.getSessionForTab(activeTab.id)
+                val activeSession = activeTab?.let { viewModel.getSessionForTab(it.id) }
                 if (activeSession != null) {
-                    EdgeSwipeNavigationContainer(
-                        canGoBack = activeTab.canGoBack || !activeTab.isSpeedDial,
-                        canGoForward = activeTab.canGoForward,
-                        onGoBack = viewModel::goBack,
-                        onGoForward = viewModel::goForward,
+                    GeckoBrowserCanvas(
+                        session = activeSession,
                         modifier = Modifier.fillMaxSize()
-                    ) {
-                        GeckoPullToRefreshContainer(
-                            canPullToRefresh = activeTab.scrollY <= 2 && !activeTab.isLoading && !isAppModeActive,
-                            isRefreshing = activeTab.isLoading,
-                            onRefresh = viewModel::reloadOrStop,
-                            modifier = Modifier.fillMaxSize()
-                        ) {
-                            GeckoBrowserCanvas(
-                                session = activeSession,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        }
-                    }
+                    )
                 }
             }
 
@@ -569,7 +596,7 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
                     history = history,
                     bookmarks = bookmarks,
                     offlineSites = offlineSites,
-                    anchorBottom = useBottomAddressBar,
+                    anchorBottom = !dockAddressAtTop,
                     onSelectUrl = { url ->
                         focusManager.clearFocus()
                         viewModel.setOmniboxFocused(false)
@@ -713,17 +740,6 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
         )
     }
 
-    if (showQrScanner) {
-        QrScannerDialog(
-            onScanned = { payload ->
-                showQrScanner = false
-                focusManager.clearFocus()
-                viewModel.openQrPayload(payload)
-            },
-            onDismiss = { showQrScanner = false }
-        )
-    }
-
     uiState.contextElement?.let { element ->
         ContextElementSheet(
             element = element,
@@ -833,6 +849,8 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
             hibernatedTabCount = uiState.hibernatedTabCount,
             isLowRamDevice = viewModel.isLowRamDevice,
             companionStatus = uiState.companionStatus,
+            deviceProtectionStatus = deviceProtectionStatus,
+            packageName = context.packageName,
             updateState = updateState,
             onSignInGoogle = { viewModel.signInWithGoogle(context) },
             onSyncAccountNow = { viewModel.syncCloudDataNow(silent = false) },
@@ -861,9 +879,76 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
                 }
             },
             onAddBlocklistDomain = viewModel::addCustomBlocklistDomain,
-            onRemoveBlocklistDomain = viewModel::removeCustomBlocklistDomain,
-            onAddAllowlistDomain = viewModel::addCustomAllowlistDomain,
-            onRemoveAllowlistDomain = viewModel::removeCustomAllowlistDomain,
+            onRemoveBlocklistDomain = { domain ->
+                runWithAntiTamperPin("Enter your PIN to remove $domain from the blocklist.") {
+                    viewModel.removeCustomBlocklistDomain(domain)
+                }
+            },
+            onAddAllowlistDomain = { domain ->
+                runWithAntiTamperPin("Enter your PIN to allowlist $domain.") {
+                    viewModel.addCustomAllowlistDomain(domain)
+                }
+            },
+            onRemoveAllowlistDomain = { domain ->
+                runWithAntiTamperPin("Enter your PIN to remove $domain from the allowlist.") {
+                    viewModel.removeCustomAllowlistDomain(domain)
+                }
+            },
+            onSetupPin = openPinSetup,
+            onChangePin = {
+                runWithAntiTamperPin("Enter your current PIN before choosing a new one.") {
+                    openPinSetup()
+                }
+            },
+            onRemovePin = {
+                runWithAntiTamperPin("Enter your PIN to remove anti-tamper protection.") {
+                    viewModel.removeAntiTamperPin()
+                }
+            },
+            onSetApkCooldownMinutes = { mins ->
+                if (mins < preferences.apkCooldownMinutes && preferences.isAntiTamperPinEnabled) {
+                    runWithAntiTamperPin("Enter your PIN to shorten the Safe APK cooling-off timer.") {
+                        viewModel.setApkCooldownMinutes(mins)
+                    }
+                } else {
+                    viewModel.setApkCooldownMinutes(mins)
+                }
+            },
+            onAddSafeApkDomain = { domain ->
+                runWithAntiTamperPin("Enter your PIN to add a trusted APK source.") {
+                    viewModel.addSafeApkAllowlistDomain(domain)
+                }
+            },
+            onRemoveSafeApkDomain = { domain ->
+                runWithAntiTamperPin("Enter your PIN to remove $domain from Safe APK sources.") {
+                    viewModel.removeSafeApkAllowlistDomain(domain)
+                }
+            },
+            onSelectDnsProvider = viewModel::setStrictDnsProvider,
+            onToggleDnsVpn = { enable ->
+                if (enable) {
+                    val prepareIntent = VpnService.prepare(context)
+                    if (prepareIntent != null) {
+                        dnsVpnConsentLauncher.launch(prepareIntent)
+                    } else {
+                        viewModel.onDnsVpnConsentResult(true)
+                    }
+                } else {
+                    runWithAntiTamperPin("Enter your PIN to stop the device-wide DNS shield.") {
+                        viewModel.stopDnsVpn()
+                    }
+                }
+            },
+            onApplyStrictPolicies = viewModel::applyStrictDevicePolicies,
+            onActivateDeviceAdmin = {
+                runCatching {
+                    deviceAdminLauncher.launch(DevicePolicyHelper.buildActivateAdminIntent(context))
+                }
+            },
+            onCopyAdbCommand = { cmd ->
+                viewModel.copyUrlToClipboard(cmd)
+                uiScope.launch { snackbarHostState.showSnackbar("ADB command copied") }
+            },
             onClearBrowsingData = viewModel::clearBrowsingData,
             onToggleBlockAutoplay = viewModel::setBlockAutoplay,
             onToggleOpenSavedAsApp = viewModel::setOpenSavedSitesAsApp,
@@ -921,370 +1006,285 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
             onDismiss = viewModel::closeOfflinePagesSheet
         )
     }
+
+    pendingApkGate?.let { gateState ->
+        SafeApkGateDialog(
+            state = gateState,
+            cooldownMinutes = preferences.apkCooldownMinutes,
+            isPinEnabled = preferences.isAntiTamperPinEnabled,
+            onUnlockAndInstall = {
+                runWithAntiTamperPin("Enter your PIN to release this verified APK for installation.") {
+                    viewModel.approveAndReleasePendingApk()
+                }
+            },
+            onDismiss = viewModel::dismissPendingApkGate
+        )
+    }
+
+    pinDialogMode?.let { mode ->
+        AntiTamperPinDialog(
+            mode = mode,
+            reasonText = pinDialogReason,
+            errorMessage = pinDialogError,
+            onSubmit = { entered ->
+                pendingPinCallback?.invoke(entered)
+            },
+            onDismiss = {
+                pinDialogMode = null
+                pinDialogError = null
+                pendingPinCallback = null
+            }
+        )
+    }
 }
 
 @Composable
-private fun OmniboxTopBar(
+private fun PageMastheadBar(
+    activeTab: BrowserTab?,
+    accountState: AccountAuthUiState,
+    isBookmarked: Boolean,
+    onShieldClick: () -> Unit,
+    onToggleBookmark: () -> Unit,
+    onSaveActiveSiteOffline: () -> Unit,
+    onReloadOrStop: () -> Unit,
+    onAccountClick: () -> Unit
+) {
+    val isIncognito = activeTab?.isIncognito == true
+    val host = remember(activeTab?.url) {
+        runCatching { Uri.parse(activeTab?.url.orEmpty()).host?.removePrefix("www.") }.getOrNull().orEmpty()
+    }
+    val headline = activeTab?.title?.takeIf { it.isNotBlank() } ?: host.ifBlank { "SakeAura" }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 1.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("page_masthead_bar")
+    ) {
+        Column(modifier = Modifier.statusBarsPadding()) {
+            Row(
+                modifier = Modifier
+                    .widthIn(max = 820.dp)
+                    .fillMaxWidth()
+                    .align(Alignment.CenterHorizontally)
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                IconButton(
+                    onClick = onShieldClick,
+                    modifier = Modifier.testTag("omnibox_shield_button")
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(
+                                when {
+                                    isIncognito -> MaterialTheme.colorScheme.tertiaryContainer
+                                    activeTab?.isFastCacheActive == true -> MaterialTheme.colorScheme.secondaryContainer
+                                    activeTab?.isSecure == true -> MaterialTheme.colorScheme.primaryContainer
+                                    else -> MaterialTheme.colorScheme.surfaceVariant
+                                }
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = when {
+                                isIncognito -> Icons.Rounded.PrivacyTip
+                                activeTab?.isSecure == true -> Icons.Outlined.Lock
+                                else -> Icons.Outlined.Shield
+                            },
+                            contentDescription = stringResource(R.string.cd_shield),
+                            tint = when {
+                                isIncognito -> MaterialTheme.colorScheme.tertiary
+                                activeTab?.isFastCacheActive == true -> MaterialTheme.colorScheme.secondary
+                                activeTab?.isSecure == true -> MaterialTheme.colorScheme.primary
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable(onClick = onShieldClick)
+                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(1.dp)
+                ) {
+                    Text(
+                        text = headline,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = host.ifBlank { if (isIncognito) "Private session" else "Protected" },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (activeTab?.isFastCacheActive == true || activeTab?.isSyncingOffline == true) {
+                            Surface(
+                                shape = RoundedCornerShape(5.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer
+                            ) {
+                                Text(
+                                    text = if (activeTab.isSyncingOffline) "SYNC" else "OFFLINE",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                IconButton(
+                    onClick = onToggleBookmark,
+                    modifier = Modifier.testTag("masthead_bookmark_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Bookmark,
+                        contentDescription = stringResource(R.string.cd_bookmark),
+                        tint = if (isBookmarked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
+                IconButton(
+                    onClick = onSaveActiveSiteOffline,
+                    modifier = Modifier.testTag("omnibox_save_site_button")
+                ) {
+                    Icon(
+                        imageVector = if (activeTab?.isFastCacheActive == true) {
+                            Icons.Filled.OfflinePin
+                        } else {
+                            Icons.Outlined.DownloadForOffline
+                        },
+                        contentDescription = stringResource(R.string.cd_download_site_offline),
+                        tint = if (activeTab?.isFastCacheActive == true) {
+                            MaterialTheme.colorScheme.secondary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
+                IconButton(
+                    onClick = onReloadOrStop,
+                    modifier = Modifier.testTag("omnibox_reload_button")
+                ) {
+                    Icon(
+                        imageVector = if (activeTab?.isLoading == true) Icons.Outlined.Close else Icons.Outlined.Refresh,
+                        contentDescription = stringResource(
+                            if (activeTab?.isLoading == true) R.string.cd_stop else R.string.cd_reload
+                        ),
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
+                IconButton(
+                    onClick = onAccountClick,
+                    modifier = Modifier.testTag("omnibox_account_button")
+                ) {
+                    val user = accountState.user
+                    if (user != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primaryContainer),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = user.displayName.take(1).uppercase(),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    } else {
+                        Icon(
+                            imageVector = Icons.Outlined.AccountCircle,
+                            contentDescription = stringResource(R.string.cd_account_sync),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
+                }
+            }
+
+            if (activeTab != null && activeTab.isLoading && !activeTab.isSpeedDial) {
+                LinearProgressIndicator(
+                    progress = { (activeTab.progress.coerceIn(5, 100)) / 100f },
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.5.dp)
+                )
+            } else {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.55f))
+            }
+        }
+    }
+}
+
+@Composable
+private fun AddressCapsuleBar(
     activeTab: BrowserTab?,
     tabCount: Int,
-    prevTabTitle: String?,
-    nextTabTitle: String?,
-    accountState: AccountAuthUiState,
     omniboxInput: String,
     isFocused: Boolean,
     isFindVisible: Boolean,
     findQuery: String,
     applyStatusBarsPadding: Boolean,
+    focusRequester: FocusRequester,
     onSwitchTabByOffset: (Int) -> Unit,
     onInputChange: (String) -> Unit,
     onFocusChange: (Boolean) -> Unit,
     onSubmit: () -> Unit,
     onPreDownloadAndOpen: () -> Unit,
-    onSaveActiveSiteOffline: () -> Unit,
     onClear: () -> Unit,
-    onReloadOrStop: () -> Unit,
     onShieldClick: () -> Unit,
-    onAccountClick: () -> Unit,
-    onOpenQrScanner: () -> Unit,
     onFindQueryChange: (String) -> Unit,
     onFindPrev: () -> Unit,
     onFindNext: () -> Unit,
     onCloseFind: () -> Unit
 ) {
     val isIncognito = activeTab?.isIncognito == true
-    val density = LocalDensity.current
-    val swipeTriggerPx = with(density) { 48.dp.toPx() }
-    val swipeSlopPx = with(density) { 12.dp.toPx() }
-    val maxVisualShiftPx = with(density) { 28.dp.toPx() }
-    var swipeOffsetPx by remember { mutableFloatStateOf(0f) }
 
     Surface(
-        color = MaterialTheme.colorScheme.surface,
+        color = if (applyStatusBarsPadding) MaterialTheme.colorScheme.surface else Color.Transparent,
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
             modifier = Modifier.then(if (applyStatusBarsPadding) Modifier.statusBarsPadding() else Modifier),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Row(
-                modifier = Modifier
-                    .widthIn(max = 760.dp)
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = when {
-                        isIncognito -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f)
-                        isFocused -> MaterialTheme.colorScheme.surface
-                        else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f)
-                    },
-                    border = BorderStroke(
-                        width = if (isFocused) 1.5.dp else 1.dp,
-                        color = when {
-                            isFocused -> MaterialTheme.colorScheme.primary
-                            isIncognito -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.5f)
-                            else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.85f)
-                        }
-                    ),
+            if (applyStatusBarsPadding && activeTab != null && activeTab.isLoading && !activeTab.isSpeedDial) {
+                LinearProgressIndicator(
+                    progress = { (activeTab.progress.coerceIn(5, 100)) / 100f },
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.surfaceVariant,
                     modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp)
-                        .graphicsLayer { translationX = swipeOffsetPx }
-                        .pointerInput(isFocused, tabCount, activeTab?.id) {
-                            if (isFocused || tabCount <= 1) {
-                                swipeOffsetPx = 0f
-                                return@pointerInput
-                            }
-                            awaitEachGesture {
-                                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                                val startX = down.position.x
-                                val startY = down.position.y
-                                var dragging = false
-                                var totalDx = 0f
-
-                                while (true) {
-                                    val event = awaitPointerEvent(pass = PointerEventPass.Initial)
-                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                    if (!change.pressed) {
-                                        if (dragging && kotlin.math.abs(totalDx) >= swipeTriggerPx) {
-                                            onSwitchTabByOffset(if (totalDx < 0f) 1 else -1)
-                                        }
-                                        swipeOffsetPx = 0f
-                                        break
-                                    }
-                                    val dx = change.position.x - startX
-                                    val dy = kotlin.math.abs(change.position.y - startY)
-                                    if (!dragging) {
-                                        if (kotlin.math.abs(dx) > swipeSlopPx && kotlin.math.abs(dx) > dy * 1.4f) {
-                                            dragging = true
-                                        } else if (dy > swipeSlopPx) {
-                                            break
-                                        }
-                                    }
-                                    if (dragging) {
-                                        totalDx = dx
-                                        swipeOffsetPx = (dx * 0.45f).coerceIn(-maxVisualShiftPx, maxVisualShiftPx)
-                                        change.consume()
-                                    }
-                                }
-                            }
-                        }
-                        .testTag("omnibox_swipe_container")
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        IconButton(
-                            onClick = onShieldClick,
-                            modifier = Modifier.testTag("omnibox_shield_button")
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(30.dp)
-                                    .clip(RoundedCornerShape(9.dp))
-                                    .background(
-                                        when {
-                                            isIncognito -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.16f)
-                                            activeTab?.isFastCacheActive == true -> MaterialTheme.colorScheme.secondaryContainer
-                                            activeTab?.isSecure == true || activeTab?.isSpeedDial == true ->
-                                                MaterialTheme.colorScheme.primaryContainer
-                                            else -> MaterialTheme.colorScheme.surfaceVariant
-                                        }
-                                    ),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = when {
-                                        isIncognito -> Icons.Rounded.PrivacyTip
-                                        activeTab?.isSecure == true -> Icons.Outlined.Lock
-                                        else -> Icons.Outlined.Shield
-                                    },
-                                    contentDescription = stringResource(R.string.cd_shield),
-                                    tint = when {
-                                        isIncognito -> MaterialTheme.colorScheme.tertiary
-                                        activeTab?.isFastCacheActive == true -> MaterialTheme.colorScheme.secondary
-                                        activeTab?.isSecure == true || activeTab?.isSpeedDial == true ->
-                                            MaterialTheme.colorScheme.primary
-                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                        }
-
-                        val displayText = if (isFocused) {
-                            omniboxInput
-                        } else {
-                            val host = runCatching { Uri.parse(omniboxInput).host }.getOrNull()
-                            if (!host.isNullOrBlank()) host.removePrefix("www.") else omniboxInput
-                        }
-
-                        Row(
-                            modifier = Modifier.weight(1f),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier.weight(1f),
-                                contentAlignment = Alignment.CenterStart
-                            ) {
-                                if (displayText.isEmpty()) {
-                                    Text(
-                                        text = stringResource(R.string.omnibox_hint),
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                BasicTextField(
-                                    value = displayText,
-                                    onValueChange = onInputChange,
-                                    singleLine = true,
-                                    textStyle = MaterialTheme.typography.bodyMedium.copy(
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        fontWeight = if (!isFocused && displayText.isNotEmpty()) FontWeight.Medium else FontWeight.Normal
-                                    ),
-                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                    keyboardOptions = KeyboardOptions(
-                                        keyboardType = KeyboardType.Uri,
-                                        imeAction = ImeAction.Go
-                                    ),
-                                    keyboardActions = KeyboardActions(onGo = { onSubmit() }),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .onFocusChanged { state -> onFocusChange(state.isFocused) }
-                                        .testTag("omnibox_input")
-                                )
-                            }
-
-                            if (!isFocused && activeTab != null && !activeTab.isSpeedDial &&
-                                (activeTab.isFastCacheActive || activeTab.isSyncingOffline)
-                            ) {
-                                Surface(
-                                    shape = RoundedCornerShape(6.dp),
-                                    color = MaterialTheme.colorScheme.secondaryContainer
-                                ) {
-                                    Text(
-                                        text = if (activeTab.isSyncingOffline) "SYNC" else "OFFLINE",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                    )
-                                }
-                            }
-                        }
-
-                        if (isFocused && omniboxInput.isNotEmpty()) {
-                            IconButton(
-                                onClick = onPreDownloadAndOpen,
-                                modifier = Modifier.testTag("omnibox_predownload_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.DownloadForOffline,
-                                    contentDescription = stringResource(R.string.cd_predownload_site),
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                            IconButton(
-                                onClick = onClear,
-                                modifier = Modifier.testTag("omnibox_clear_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.Close,
-                                    contentDescription = stringResource(R.string.cd_clear_omnibox),
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                        } else if (activeTab != null && !activeTab.isSpeedDial) {
-                            IconButton(
-                                onClick = onSaveActiveSiteOffline,
-                                modifier = Modifier.testTag("omnibox_save_site_button")
-                            ) {
-                                Icon(
-                                    imageVector = if (activeTab.isFastCacheActive) {
-                                        Icons.Filled.OfflinePin
-                                    } else {
-                                        Icons.Outlined.DownloadForOffline
-                                    },
-                                    contentDescription = stringResource(R.string.cd_download_site_offline),
-                                    tint = if (activeTab.isFastCacheActive) {
-                                        MaterialTheme.colorScheme.secondary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                            IconButton(
-                                onClick = onReloadOrStop,
-                                modifier = Modifier.testTag("omnibox_reload_button")
-                            ) {
-                                Icon(
-                                    imageVector = if (activeTab.isLoading) Icons.Outlined.Close else Icons.Outlined.Refresh,
-                                    contentDescription = stringResource(
-                                        if (activeTab.isLoading) R.string.cd_stop else R.string.cd_reload
-                                    ),
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-
-                if (isFocused) {
-                    Surface(
-                        onClick = onOpenQrScanner,
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.8f),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("omnibox_qr_scan_button")
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Outlined.QrCodeScanner,
-                                contentDescription = stringResource(R.string.cd_scan_qr),
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(21.dp)
-                            )
-                        }
-                    }
-                } else {
-                    Surface(
-                        onClick = onAccountClick,
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.85f)),
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("omnibox_account_button")
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            val user = accountState.user
-                            if (user != null) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(28.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(MaterialTheme.colorScheme.primaryContainer),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = user.displayName.take(1).uppercase(),
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Outlined.AccountCircle,
-                                    contentDescription = stringResource(R.string.cd_account_sync),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(21.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (kotlin.math.abs(swipeOffsetPx) > 6f && tabCount > 1 && !isFocused) {
-                val targetLabel = if (swipeOffsetPx > 0f) {
-                    "← ${prevTabTitle ?: "Previous tab"}"
-                } else {
-                    "${nextTabTitle ?: "Next tab"} →"
-                }
-                val isArmed = kotlin.math.abs(swipeOffsetPx) >= (maxVisualShiftPx * 0.72f)
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = if (isArmed) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
-                    border = BorderStroke(
-                        1.dp,
-                        if (isArmed) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
-                    ),
-                    modifier = Modifier
-                        .padding(horizontal = 16.dp, vertical = 2.dp)
-                        .testTag("omnibox_tab_preview_chip")
-                ) {
-                    Text(
-                        text = targetLabel,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (isArmed) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
-                    )
-                }
+                        .fillMaxWidth()
+                        .height(2.5.dp)
+                )
             }
 
             AnimatedVisibility(visible = isFindVisible) {
@@ -1292,14 +1292,14 @@ private fun OmniboxTopBar(
                     modifier = Modifier
                         .widthIn(max = 760.dp)
                         .fillMaxWidth()
-                        .padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
+                        .padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.8f)),
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.75f)),
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 48.dp)
@@ -1337,94 +1337,195 @@ private fun OmniboxTopBar(
                 }
             }
 
-            if (activeTab != null && activeTab.isLoading && !activeTab.isSpeedDial) {
-                LinearProgressIndicator(
-                    progress = { (activeTab.progress.coerceIn(5, 100)) / 100f },
-                    color = MaterialTheme.colorScheme.primary,
-                    trackColor = MaterialTheme.colorScheme.surfaceVariant,
+            Row(
+                modifier = Modifier
+                    .widthIn(max = 760.dp)
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = when {
+                        isIncognito -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.58f)
+                        isFocused -> MaterialTheme.colorScheme.surface
+                        else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.78f)
+                    },
+                    border = BorderStroke(
+                        width = if (isFocused) 1.5.dp else 1.dp,
+                        color = when {
+                            isFocused -> MaterialTheme.colorScheme.primary
+                            isIncognito -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)
+                            else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.65f)
+                        }
+                    ),
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .height(2.dp)
-                )
-            } else {
-                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.7f))
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("address_capsule_container")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(
+                            onClick = onShieldClick,
+                            modifier = Modifier.testTag("address_search_icon_button")
+                        ) {
+                            Icon(
+                                imageVector = when {
+                                    isFocused || omniboxInput.isBlank() -> Icons.Outlined.Search
+                                    isIncognito -> Icons.Rounded.PrivacyTip
+                                    activeTab?.isSecure == true -> Icons.Outlined.Lock
+                                    else -> Icons.Outlined.Shield
+                                },
+                                contentDescription = stringResource(R.string.cd_shield),
+                                tint = when {
+                                    isFocused -> MaterialTheme.colorScheme.primary
+                                    isIncognito -> MaterialTheme.colorScheme.tertiary
+                                    activeTab?.isSecure == true -> MaterialTheme.colorScheme.primary
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+
+                        val displayText = if (isFocused) {
+                            omniboxInput
+                        } else {
+                            val host = runCatching { Uri.parse(omniboxInput).host }.getOrNull()
+                            if (!host.isNullOrBlank()) host.removePrefix("www.") else omniboxInput
+                        }
+
+                        Box(
+                            modifier = Modifier.weight(1f),
+                            contentAlignment = Alignment.CenterStart
+                        ) {
+                            if (displayText.isEmpty()) {
+                                Text(
+                                    text = stringResource(R.string.omnibox_hint),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            BasicTextField(
+                                value = displayText,
+                                onValueChange = onInputChange,
+                                singleLine = true,
+                                textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    fontWeight = if (!isFocused && displayText.isNotEmpty()) FontWeight.Medium else FontWeight.Normal
+                                ),
+                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Uri,
+                                    imeAction = ImeAction.Go
+                                ),
+                                keyboardActions = KeyboardActions(onGo = { onSubmit() }),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .focusRequester(focusRequester)
+                                    .onFocusChanged { state -> onFocusChange(state.isFocused) }
+                                    .testTag("omnibox_input")
+                            )
+                        }
+
+                        if (isFocused && omniboxInput.isNotEmpty()) {
+                            IconButton(
+                                onClick = onPreDownloadAndOpen,
+                                modifier = Modifier.testTag("omnibox_predownload_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.DownloadForOffline,
+                                    contentDescription = stringResource(R.string.cd_predownload_site),
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = onClear,
+                                modifier = Modifier.testTag("omnibox_clear_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Close,
+                                    contentDescription = stringResource(R.string.cd_clear_omnibox),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        } else if (!isFocused && tabCount > 1) {
+                            IconButton(
+                                onClick = { onSwitchTabByOffset(-1) },
+                                modifier = Modifier.testTag("tab_prev_step_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ChevronLeft,
+                                    contentDescription = "Previous tab",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = { onSwitchTabByOffset(1) },
+                                modifier = Modifier.testTag("tab_next_step_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ChevronRight,
+                                    contentDescription = "Next tab",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (applyStatusBarsPadding) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.55f))
             }
         }
     }
 }
 
 @Composable
-private fun BrowserBottomBar(
+private fun DockedCommandDeck(
     activeTab: BrowserTab?,
     tabCount: Int,
+    showAddressCapsule: Boolean,
+    addressCapsule: @Composable () -> Unit,
     onBack: () -> Unit,
     onForward: () -> Unit,
     onHome: () -> Unit,
+    onReloadOrStop: () -> Unit,
     onOpenTabs: () -> Unit,
-    onSwitchTabByOffset: (Int) -> Unit,
     onOpenMenu: () -> Unit
 ) {
-    val density = LocalDensity.current
-    val swipeTriggerPx = with(density) { 44.dp.toPx() }
-    val swipeSlopPx = with(density) { 12.dp.toPx() }
-    val maxShiftPx = with(density) { 24.dp.toPx() }
-    var horizontalShiftPx by remember { mutableFloatStateOf(0f) }
-
     Surface(
         color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 4.dp,
+        shadowElevation = 8.dp,
+        shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
         modifier = Modifier
             .fillMaxWidth()
-            .pointerInput(tabCount, activeTab?.id) {
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                    val startX = down.position.x
-                    val startY = down.position.y
-                    var mode = 0 // 1 = horizontal tab switch, 2 = vertical up open tabs
-                    var totalDx = 0f
-                    var totalDy = 0f
-
-                    while (true) {
-                        val event = awaitPointerEvent(pass = PointerEventPass.Initial)
-                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                        if (!change.pressed) {
-                            if (mode == 1 && tabCount > 1 && kotlin.math.abs(totalDx) >= swipeTriggerPx) {
-                                onSwitchTabByOffset(if (totalDx < 0f) 1 else -1)
-                            } else if (mode == 2 && totalDy <= -swipeTriggerPx) {
-                                onOpenTabs()
-                            }
-                            horizontalShiftPx = 0f
-                            break
-                        }
-                        val dx = change.position.x - startX
-                        val dy = change.position.y - startY
-                        if (mode == 0) {
-                            if (tabCount > 1 && kotlin.math.abs(dx) > swipeSlopPx && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.4f) {
-                                mode = 1
-                            } else if (dy < -swipeSlopPx && kotlin.math.abs(dy) > kotlin.math.abs(dx) * 1.4f) {
-                                mode = 2
-                            } else if (dy > swipeSlopPx) {
-                                break
-                            }
-                        }
-                        if (mode == 1) {
-                            totalDx = dx
-                            horizontalShiftPx = (dx * 0.4f).coerceIn(-maxShiftPx, maxShiftPx)
-                            change.consume()
-                        } else if (mode == 2) {
-                            totalDy = dy
-                            change.consume()
-                        }
-                    }
-                }
-            }
             .testTag("browser_bottom_bar")
     ) {
         Column(modifier = Modifier.navigationBarsPadding()) {
-            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.7f))
+            if (showAddressCapsule) {
+                Spacer(Modifier.height(4.dp))
+                addressCapsule()
+            }
+
             Row(
                 modifier = Modifier
+                    .widthIn(max = 760.dp)
                     .fillMaxWidth()
-                    .graphicsLayer { translationX = horizontalShiftPx }
+                    .align(Alignment.CenterHorizontally)
                     .padding(horizontal = 8.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
@@ -1453,18 +1554,18 @@ private fun BrowserBottomBar(
                 }
                 Surface(
                     onClick = onHome,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(14.dp),
                     color = if (activeTab?.isSpeedDial == true) {
                         MaterialTheme.colorScheme.primaryContainer
                     } else {
-                        Color.Transparent
+                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
                     },
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .testTag("nav_home_button")
                 ) {
                     Box(
-                        modifier = Modifier.padding(horizontal = 16.dp),
+                        modifier = Modifier.padding(horizontal = 18.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
@@ -1479,9 +1580,23 @@ private fun BrowserBottomBar(
                         )
                     }
                 }
+                if (!showAddressCapsule && activeTab != null && !activeTab.isSpeedDial) {
+                    IconButton(
+                        onClick = onReloadOrStop,
+                        modifier = Modifier.testTag("deck_reload_button")
+                    ) {
+                        Icon(
+                            imageVector = if (activeTab.isLoading) Icons.Outlined.Close else Icons.Outlined.Refresh,
+                            contentDescription = stringResource(
+                                if (activeTab.isLoading) R.string.cd_stop else R.string.cd_reload
+                            ),
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
                 Surface(
                     onClick = onOpenTabs,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(14.dp),
                     color = Color.Transparent,
                     modifier = Modifier
                         .heightIn(min = 48.dp)
@@ -1492,7 +1607,7 @@ private fun BrowserBottomBar(
                         contentAlignment = Alignment.Center
                     ) {
                         Surface(
-                            shape = RoundedCornerShape(6.dp),
+                            shape = RoundedCornerShape(7.dp),
                             border = BorderStroke(1.6.dp, MaterialTheme.colorScheme.onSurface),
                             color = Color.Transparent
                         ) {
@@ -1528,7 +1643,9 @@ private fun SpeedDialWorkspace(
     signedInSites: List<SignedInSiteRecord>,
     blockedTrackerCount: Int,
     blockedThreatCount: Int,
+    accountState: AccountAuthUiState,
     updateState: UpdateState,
+    onFocusSearch: () -> Unit,
     onAddShortcut: () -> Unit,
     onEditShortcut: (BookmarkEntity) -> Unit,
     onOpenWebApp: (String, String) -> Unit,
@@ -1552,11 +1669,11 @@ private fun SpeedDialWorkspace(
     var offlineQuery by remember { mutableStateOf("") }
     val filteredSites = remember(cachedSites, offlineQuery) {
         val q = offlineQuery.trim()
-        if (q.isEmpty()) cachedSites.take(12)
+        if (q.isEmpty()) cachedSites.take(10)
         else cachedSites.filter {
             it.title.contains(q, ignoreCase = true) ||
                 it.normalizedUrl.contains(q, ignoreCase = true)
-        }.take(12)
+        }.take(10)
     }
 
     Box(
@@ -1566,155 +1683,152 @@ private fun SpeedDialWorkspace(
         contentAlignment = Alignment.TopCenter
     ) {
         LazyVerticalGrid(
-            columns = GridCells.Adaptive(minSize = 152.dp),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 24.dp),
+            columns = GridCells.Adaptive(minSize = 154.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 24.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier
-                .widthIn(max = 720.dp)
+                .widthIn(max = 760.dp)
                 .fillMaxSize()
         ) {
-            item(key = "hero_banner", span = { GridItemSpan(maxLineSpan) }) {
-                val headerBrush = if (isIncognito) {
-                    Brush.linearGradient(listOf(Color(0xFF1E1B4B), Color(0xFF0F172A)))
-                } else {
-                    Brush.linearGradient(listOf(Color(0xFF0F172A), Color(0xFF1E293B)))
-                }
-                val accentLineColor = if (isIncognito) Color(0xFFA78BFA) else Color(0xFF60A5FA)
-                val statusAccentColor = if (isIncognito) Color(0xFFA78BFA) else Color(0xFF34D399)
-
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = Color(0xFF0F172A),
-                    border = BorderStroke(
-                        1.dp,
-                        if (isIncognito) Color(0xFF4C1D95) else Color(0xFF334155)
-                    ),
-                    modifier = Modifier.fillMaxWidth()
+            item(key = "workspace_header", span = { GridItemSpan(maxLineSpan) }) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(headerBrush)
-                            .drawBehind {
-                                val step = 28.dp.toPx()
-                                val lineColor = Color.White.copy(alpha = 0.045f)
-                                var x = step
-                                while (x < size.width) {
-                                    drawLine(lineColor, Offset(x, 0f), Offset(x, size.height), strokeWidth = 1f)
-                                    x += step
-                                }
-                                var y = step
-                                while (y < size.height) {
-                                    drawLine(lineColor, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)
-                                    y += step
-                                }
-                                drawCircle(
-                                    brush = Brush.radialGradient(
-                                        colors = listOf(accentLineColor.copy(alpha = 0.16f), Color.Transparent),
-                                        center = Offset(size.width * 0.88f, size.height * 0.2f),
-                                        radius = size.width * 0.45f
-                                    ),
-                                    radius = size.width * 0.45f,
-                                    center = Offset(size.width * 0.88f, size.height * 0.2f)
-                                )
-                            }
-                            .padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (isIncognito) {
+                                MaterialTheme.colorScheme.tertiaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.primaryContainer
+                            },
+                            modifier = Modifier.size(44.dp)
                         ) {
-                            Column(
-                                modifier = Modifier.weight(1f).padding(end = 10.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Surface(
-                                        shape = RoundedCornerShape(6.dp),
-                                        color = statusAccentColor.copy(alpha = 0.16f),
-                                        border = BorderStroke(1.dp, statusAccentColor.copy(alpha = 0.35f))
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = if (isIncognito) Icons.Rounded.PrivacyTip else Icons.Outlined.Shield,
-                                                contentDescription = null,
-                                                tint = statusAccentColor,
-                                                modifier = Modifier.size(12.dp)
-                                            )
-                                            Text(
-                                                text = if (isIncognito) "PRIVATE SESSION" else "SHIELD ACTIVE",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = statusAccentColor
-                                            )
-                                        }
-                                    }
-                                }
-                                Text(
-                                    text = if (isIncognito) "Incognito Workspace" else "SakeAura Workspace",
-                                    style = MaterialTheme.typography.headlineMedium,
-                                    color = Color.White
-                                )
-                                Text(
-                                    text = if (isIncognito) {
-                                        "Zero local history • isolated session storage"
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = if (isIncognito) Icons.Rounded.PrivacyTip else Icons.Outlined.Shield,
+                                    contentDescription = null,
+                                    tint = if (isIncognito) {
+                                        MaterialTheme.colorScheme.tertiary
                                     } else {
-                                        "Protected browsing with local offline archiving"
+                                        MaterialTheme.colorScheme.primary
                                     },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Color(0xFF94A3B8),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    modifier = Modifier.size(24.dp)
                                 )
                             }
-                            Surface(
-                                onClick = onOpenSettings,
-                                shape = RoundedCornerShape(12.dp),
-                                color = Color.White.copy(alpha = 0.08f),
-                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
-                                modifier = Modifier.size(48.dp)
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = if (isIncognito) "Private Mode" else "SakeAura",
+                                style = MaterialTheme.typography.headlineSmall,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = if (isIncognito) {
+                                    "Isolated session • no history saved"
+                                } else {
+                                    "Protected browser & offline reader"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val user = accountState.user
+                        Surface(
+                            onClick = onOpenSettings,
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)),
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("workspace_settings_button")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                if (user != null) {
+                                    Text(
+                                        text = user.displayName.take(1).uppercase(),
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                } else {
                                     Icon(
                                         imageVector = Icons.Outlined.Settings,
                                         contentDescription = "Open settings",
-                                        tint = Color.White,
+                                        tint = MaterialTheme.colorScheme.onSurface,
                                         modifier = Modifier.size(20.dp)
                                     )
                                 }
                             }
                         }
+                    }
+                }
+            }
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            item(key = "workspace_search_card", span = { GridItemSpan(maxLineSpan) }) {
+                Surface(
+                    onClick = onFocusSearch,
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.85f)),
+                    tonalElevation = 1.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 54.dp)
+                        .testTag("workspace_search_launcher")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Search,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Text(
+                            text = stringResource(R.string.omnibox_hint),
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (isIncognito) {
+                                MaterialTheme.colorScheme.tertiaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.primaryContainer
+                            }
                         ) {
-                            WorkspaceMetricCell(
-                                value = blockedTrackerCount.toString(),
-                                label = "Trackers",
-                                accent = statusAccentColor,
-                                modifier = Modifier.weight(1f)
-                            )
-                            WorkspaceMetricCell(
-                                value = blockedThreatCount.toString(),
-                                label = "Threats",
-                                accent = accentLineColor,
-                                modifier = Modifier.weight(1f)
-                            )
-                            WorkspaceMetricCell(
-                                value = cachedSites.size.toString(),
-                                label = "Offline",
-                                accent = Color(0xFFE2E8F0),
-                                modifier = Modifier.weight(1f)
+                            Text(
+                                text = if (isIncognito) "PRIVATE" else "SAFE",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = if (isIncognito) {
+                                    MaterialTheme.colorScheme.onTertiaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                },
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                             )
                         }
                     }
@@ -1725,7 +1839,7 @@ private fun SpeedDialWorkspace(
                 item(key = "update_banner", span = { GridItemSpan(maxLineSpan) }) {
                     Surface(
                         onClick = onOpenSettings,
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(14.dp),
                         color = MaterialTheme.colorScheme.secondaryContainer,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.4f)),
                         modifier = Modifier
@@ -1758,35 +1872,277 @@ private fun SpeedDialWorkspace(
                 }
             }
 
-            item(key = "quick_actions_row", span = { GridItemSpan(maxLineSpan) }) {
+            item(key = "protection_metrics", span = { GridItemSpan(maxLineSpan) }) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    HomeQuickPill(
-                        icon = Icons.Outlined.Bookmark,
-                        label = "Bookmarks",
-                        onClick = onOpenBookmarks,
+                    WorkspaceStatTile(
+                        value = blockedTrackerCount.toString(),
+                        label = "Trackers",
+                        accent = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.weight(1f)
                     )
-                    HomeQuickPill(
-                        icon = Icons.Outlined.History,
-                        label = "History",
-                        onClick = onOpenHistory,
+                    WorkspaceStatTile(
+                        value = blockedThreatCount.toString(),
+                        label = "Blocked",
+                        accent = MaterialTheme.colorScheme.tertiary,
                         modifier = Modifier.weight(1f)
                     )
-                    HomeQuickPill(
-                        icon = Icons.Outlined.Download,
-                        label = "Downloads",
-                        onClick = onOpenDownloads,
+                    WorkspaceStatTile(
+                        value = cachedSites.size.toString(),
+                        label = "Saved Sites",
+                        accent = MaterialTheme.colorScheme.secondary,
                         modifier = Modifier.weight(1f)
                     )
-                    HomeQuickPill(
-                        icon = Icons.Rounded.Add,
-                        label = "Add Site",
-                        onClick = onAddShortcut,
-                        modifier = Modifier.weight(1f).testTag("add_shortcut_button")
+                }
+            }
+
+            item(key = "bento_hub_header", span = { GridItemSpan(maxLineSpan) }) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        WorkspaceHubCard(
+                            icon = Icons.Outlined.Bookmark,
+                            label = "Bookmarks",
+                            subtitle = if (bookmarks.isEmpty()) "Save links" else "${bookmarks.size} saved",
+                            onClick = onOpenBookmarks,
+                            modifier = Modifier.weight(1f)
+                        )
+                        WorkspaceHubCard(
+                            icon = Icons.Outlined.History,
+                            label = "History",
+                            subtitle = "Recent visits",
+                            onClick = onOpenHistory,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        WorkspaceHubCard(
+                            icon = Icons.Outlined.Download,
+                            label = "Downloads",
+                            subtitle = "Files & offline",
+                            onClick = onOpenDownloads,
+                            modifier = Modifier.weight(1f)
+                        )
+                        WorkspaceHubCard(
+                            icon = Icons.Rounded.Add,
+                            label = "Add Site",
+                            subtitle = "Pin shortcut",
+                            onClick = onAddShortcut,
+                            modifier = Modifier.weight(1f).testTag("add_shortcut_button")
+                        )
+                    }
+                }
+            }
+
+            item(key = "pinned_header", span = { GridItemSpan(maxLineSpan) }) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (bookmarks.isEmpty()) "Pinned Sites" else "Pinned Sites (${bookmarks.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onBackground
                     )
+                }
+            }
+
+            if (bookmarks.isEmpty()) {
+                item(key = "empty_shortcuts", span = { GridItemSpan(maxLineSpan) }) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.padding(16.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(MaterialTheme.colorScheme.primaryContainer),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Language,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "No pinned sites yet",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Add portals or docs for one-tap access.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            FilledTonalButton(
+                                onClick = onAddShortcut,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("empty_add_shortcut_button")
+                            ) {
+                                Text("Add")
+                            }
+                        }
+                    }
+                }
+            } else {
+                items(bookmarks, key = { it.id }) { item ->
+                    val shortHost = remember(item.url) {
+                        runCatching { Uri.parse(item.url).host?.removePrefix("www.") }.getOrNull().orEmpty()
+                    }
+                    val badgeTone = kotlin.math.abs(item.title.hashCode()) % 3
+                    val badgeBg = when (badgeTone) {
+                        0 -> MaterialTheme.colorScheme.primaryContainer
+                        1 -> MaterialTheme.colorScheme.secondaryContainer
+                        else -> MaterialTheme.colorScheme.surfaceVariant
+                    }
+                    val badgeFg = when (badgeTone) {
+                        0 -> MaterialTheme.colorScheme.onPrimaryContainer
+                        1 -> MaterialTheme.colorScheme.onSecondaryContainer
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+
+                    Surface(
+                        onClick = { onOpenBookmark(item.url) },
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 66.dp)
+                            .testTag("speed_dial_${item.title}")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, end = 2.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(badgeBg),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = item.title.take(1).uppercase(),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = badgeFg,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = item.title,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (shortHost.isNotBlank()) {
+                                    Text(
+                                        text = shortHost,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            var menuExpanded by remember { mutableStateOf(false) }
+                            Box {
+                                IconButton(
+                                    onClick = { menuExpanded = true },
+                                    modifier = Modifier.testTag("shortcut_menu_${item.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.MoreVert,
+                                        contentDescription = "Shortcut options",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = menuExpanded,
+                                    onDismissRequest = { menuExpanded = false }
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Open as Web App") },
+                                        leadingIcon = {
+                                            Icon(Icons.Outlined.OpenInFull, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        },
+                                        onClick = {
+                                            menuExpanded = false
+                                            onOpenWebApp(item.url, item.title)
+                                        },
+                                        modifier = Modifier.testTag("shortcut_open_webapp_${item.id}")
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Edit") },
+                                        leadingIcon = {
+                                            Icon(Icons.Outlined.Edit, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        },
+                                        onClick = {
+                                            menuExpanded = false
+                                            onEditShortcut(item)
+                                        },
+                                        modifier = Modifier.testTag("shortcut_edit_${item.id}")
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Add to Home Screen") },
+                                        leadingIcon = {
+                                            Icon(Icons.Outlined.AddToHomeScreen, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        },
+                                        onClick = {
+                                            menuExpanded = false
+                                            onPinToHomeScreen(item.title, item.url)
+                                        },
+                                        modifier = Modifier.testTag("shortcut_pin_${item.id}")
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Remove") },
+                                        leadingIcon = {
+                                            Icon(
+                                                Icons.Outlined.Delete,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        },
+                                        onClick = {
+                                            menuExpanded = false
+                                            onDeleteShortcut(item.id)
+                                        },
+                                        modifier = Modifier.testTag("remove_shortcut_${item.id}")
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1794,93 +2150,91 @@ private fun SpeedDialWorkspace(
                 item(key = "signed_in_quick_section", span = { GridItemSpan(maxLineSpan) }) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 4.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
                                 text = "Signed-In Sites (${signedInSites.size})",
-                                style = MaterialTheme.typography.titleLarge,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onBackground
                             )
                             Text(
-                                text = "1-tap offline save",
+                                text = "Tap to save offline",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary
                             )
                         }
-                        LazyRow(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            items(signedInSites, key = { "sd_signed_${it.host}" }) { record ->
-                                val isSavedOffline = cachedSites.any { it.host.equals(record.host, ignoreCase = true) }
-                                Surface(
-                                    onClick = { onOpenSignedInSite(record.url) },
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = MaterialTheme.colorScheme.surface,
-                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
-                                    modifier = Modifier
-                                        .width(228.dp)
-                                        .heightIn(min = 66.dp)
-                                        .testTag("speed_dial_signed_in_${record.host}")
+                        signedInSites.forEach { record ->
+                            val isSavedOffline = cachedSites.any { it.host.equals(record.host, ignoreCase = true) }
+                            Surface(
+                                onClick = { onOpenSignedInSite(record.url) },
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 60.dp)
+                                    .testTag("speed_dial_signed_in_${record.host}")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(start = 12.dp, end = 2.dp, top = 6.dp, bottom = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Row(
-                                        modifier = Modifier.padding(start = 12.dp, end = 2.dp, top = 8.dp, bottom = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically
+                                    Box(
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(MaterialTheme.colorScheme.primaryContainer),
+                                        contentAlignment = Alignment.Center
                                     ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(34.dp)
-                                                .clip(RoundedCornerShape(9.dp))
-                                                .background(MaterialTheme.colorScheme.primaryContainer),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Outlined.VerifiedUser,
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                        Spacer(Modifier.width(10.dp))
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = record.title.ifBlank { record.host },
-                                                style = MaterialTheme.typography.labelLarge,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                            Text(
-                                                text = if (isSavedOffline) "${record.host} • Saved" else record.host,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = if (isSavedOffline) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                        IconButton(
-                                            onClick = { onSaveSignedInSiteOffline(record.url) },
-                                            modifier = Modifier.testTag("speed_dial_save_signed_in_${record.host}")
-                                        ) {
-                                            Icon(
-                                                imageVector = if (isSavedOffline) Icons.Filled.OfflinePin else Icons.Outlined.DownloadForOffline,
-                                                contentDescription = "Save ${record.host} offline",
-                                                tint = if (isSavedOffline) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(20.dp)
-                                            )
-                                        }
-                                        IconButton(
-                                            onClick = { onRemoveSignedInSite(record.host) },
-                                            modifier = Modifier.testTag("speed_dial_remove_signed_in_${record.host}")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Outlined.Close,
-                                                contentDescription = "Dismiss ${record.host}",
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        }
+                                        Icon(
+                                            imageVector = Icons.Outlined.VerifiedUser,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    Spacer(Modifier.width(10.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = record.title.ifBlank { record.host },
+                                            style = MaterialTheme.typography.labelLarge,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = if (isSavedOffline) "${record.host} • Saved offline" else record.host,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (isSavedOffline) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onSaveSignedInSiteOffline(record.url) },
+                                        modifier = Modifier.testTag("speed_dial_save_signed_in_${record.host}")
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isSavedOffline) Icons.Filled.OfflinePin else Icons.Outlined.DownloadForOffline,
+                                            contentDescription = "Save ${record.host} offline",
+                                            tint = if (isSavedOffline) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onRemoveSignedInSite(record.host) },
+                                        modifier = Modifier.testTag("speed_dial_remove_signed_in_${record.host}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Close,
+                                            contentDescription = "Dismiss ${record.host}",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(16.dp)
+                                        )
                                     }
                                 }
                             }
@@ -1893,13 +2247,16 @@ private fun SpeedDialWorkspace(
                 item(key = "offline_section", span = { GridItemSpan(maxLineSpan) }) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 4.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
                                 text = "Offline Library (${cachedSites.size})",
-                                style = MaterialTheme.typography.titleLarge,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onBackground
                             )
                             TextButton(
@@ -1908,7 +2265,7 @@ private fun SpeedDialWorkspace(
                             ) {
                                 Icon(Icons.Outlined.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("Sync")
+                                Text("Sync All")
                             }
                         }
 
@@ -1916,7 +2273,7 @@ private fun SpeedDialWorkspace(
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
                                 color = MaterialTheme.colorScheme.surface,
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .heightIn(min = 48.dp)
@@ -1980,54 +2337,50 @@ private fun SpeedDialWorkspace(
                                 modifier = Modifier.padding(vertical = 6.dp)
                             )
                         } else {
-                            LazyRow(
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                items(filteredSites, key = { it.normalizedUrl }) { site ->
-                                    Surface(
-                                        onClick = { onOpenOfflineSite(site) },
-                                        shape = RoundedCornerShape(14.dp),
-                                        color = MaterialTheme.colorScheme.surface,
-                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                                        modifier = Modifier
-                                            .width(176.dp)
-                                            .heightIn(min = 64.dp)
+                            filteredSites.forEach { site ->
+                                Surface(
+                                    onClick = { onOpenOfflineSite(site) },
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = MaterialTheme.colorScheme.surface,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 58.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                            verticalAlignment = Alignment.CenterVertically
+                                        Box(
+                                            modifier = Modifier
+                                                .size(34.dp)
+                                                .clip(RoundedCornerShape(9.dp))
+                                                .background(MaterialTheme.colorScheme.secondaryContainer),
+                                            contentAlignment = Alignment.Center
                                         ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(34.dp)
-                                                    .clip(RoundedCornerShape(9.dp))
-                                                    .background(MaterialTheme.colorScheme.secondaryContainer),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Filled.OfflinePin,
-                                                    contentDescription = null,
-                                                    tint = MaterialTheme.colorScheme.secondary,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                            }
-                                            Spacer(Modifier.width(10.dp))
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = site.title,
-                                                    style = MaterialTheme.typography.labelLarge,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                                val pageWord = if (site.pageCount > 1) "${site.pageCount}p" else "1p"
-                                                Text(
-                                                    text = "$pageWord • ${(site.sizeBytes / 1024L).coerceAtLeast(1L)} KB",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    maxLines = 1
-                                                )
-                                            }
+                                            Icon(
+                                                imageVector = Icons.Filled.OfflinePin,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.secondary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        Spacer(Modifier.width(10.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = site.title,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            val pageWord = if (site.pageCount > 1) "${site.pageCount} pages" else "1 page"
+                                            Text(
+                                                text = "${site.host} • $pageWord • ${(site.sizeBytes / 1024L).coerceAtLeast(1L)} KB",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
                                         }
                                     }
                                 }
@@ -2036,250 +2389,30 @@ private fun SpeedDialWorkspace(
                     }
                 }
             }
-
-            item(key = "pinned_header", span = { GridItemSpan(maxLineSpan) }) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = if (bookmarks.isEmpty()) "Pinned Sites" else "Pinned Sites (${bookmarks.size})",
-                        style = MaterialTheme.typography.titleLarge,
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
-                }
-            }
-
-            if (bookmarks.isEmpty()) {
-                item(key = "empty_shortcuts", span = { GridItemSpan(maxLineSpan) }) {
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.padding(horizontal = 24.dp, vertical = 26.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(MaterialTheme.colorScheme.primaryContainer),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.Language,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(24.dp)
-                                )
-                            }
-                            Text(
-                                text = "No pinned sites",
-                                style = MaterialTheme.typography.titleLarge,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                textAlign = TextAlign.Center
-                            )
-                            Text(
-                                text = "Pin portals, dashboards, and reference docs for quick launch.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center
-                            )
-                            Spacer(Modifier.height(2.dp))
-                            Button(
-                                onClick = onAddShortcut,
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .testTag("empty_add_shortcut_button")
-                            ) {
-                                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Add Site")
-                            }
-                        }
-                    }
-                }
-            } else {
-                items(bookmarks, key = { it.id }) { item ->
-                    val shortHost = remember(item.url) {
-                        runCatching { Uri.parse(item.url).host?.removePrefix("www.") }.getOrNull().orEmpty()
-                    }
-                    val badgeTone = kotlin.math.abs(item.title.hashCode()) % 3
-                    val badgeBg = when (badgeTone) {
-                        0 -> MaterialTheme.colorScheme.primaryContainer
-                        1 -> MaterialTheme.colorScheme.secondaryContainer
-                        else -> MaterialTheme.colorScheme.surfaceVariant
-                    }
-                    val badgeFg = when (badgeTone) {
-                        0 -> MaterialTheme.colorScheme.onPrimaryContainer
-                        1 -> MaterialTheme.colorScheme.onSecondaryContainer
-                        else -> MaterialTheme.colorScheme.onSurfaceVariant
-                    }
-
-                    Surface(
-                        onClick = { onOpenBookmark(item.url) },
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 92.dp)
-                            .testTag("speed_dial_${item.title}")
-                    ) {
-                        Box(modifier = Modifier.fillMaxSize()) {
-                            var menuExpanded by remember { mutableStateOf(false) }
-                            Box(modifier = Modifier.align(Alignment.TopEnd)) {
-                                IconButton(
-                                    onClick = { menuExpanded = true },
-                                    modifier = Modifier.testTag("shortcut_menu_${item.id}")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.MoreVert,
-                                        contentDescription = "Shortcut options",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                                DropdownMenu(
-                                    expanded = menuExpanded,
-                                    onDismissRequest = { menuExpanded = false }
-                                ) {
-                                    DropdownMenuItem(
-                                        text = { Text("Open as Web App") },
-                                        leadingIcon = {
-                                            Icon(
-                                                imageVector = Icons.Outlined.OpenInFull,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        },
-                                        onClick = {
-                                            menuExpanded = false
-                                            onOpenWebApp(item.url, item.title)
-                                        },
-                                        modifier = Modifier.testTag("shortcut_open_webapp_${item.id}")
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Edit") },
-                                        leadingIcon = {
-                                            Icon(
-                                                imageVector = Icons.Outlined.Edit,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        },
-                                        onClick = {
-                                            menuExpanded = false
-                                            onEditShortcut(item)
-                                        },
-                                        modifier = Modifier.testTag("shortcut_edit_${item.id}")
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Add to Home Screen") },
-                                        leadingIcon = {
-                                            Icon(
-                                                imageVector = Icons.Outlined.AddToHomeScreen,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        },
-                                        onClick = {
-                                            menuExpanded = false
-                                            onPinToHomeScreen(item.title, item.url)
-                                        },
-                                        modifier = Modifier.testTag("shortcut_pin_${item.id}")
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Remove") },
-                                        leadingIcon = {
-                                            Icon(
-                                                imageVector = Icons.Outlined.Delete,
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.error,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        },
-                                        onClick = {
-                                            menuExpanded = false
-                                            onDeleteShortcut(item.id)
-                                        },
-                                        modifier = Modifier.testTag("remove_shortcut_${item.id}")
-                                    )
-                                }
-                            }
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 14.dp, end = 40.dp, top = 14.dp, bottom = 14.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(34.dp)
-                                        .clip(RoundedCornerShape(9.dp))
-                                        .background(badgeBg),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = item.title.take(1).uppercase(),
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = badgeFg,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(
-                                        text = item.title,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    if (shortHost.isNotBlank()) {
-                                        Text(
-                                            text = shortHost,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 }
 
 @Composable
-private fun WorkspaceMetricCell(
+private fun WorkspaceStatTile(
     value: String,
     label: String,
     accent: Color,
     modifier: Modifier = Modifier
 ) {
     Surface(
-        shape = RoundedCornerShape(10.dp),
-        color = Color.White.copy(alpha = 0.06f),
-        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.1f)),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.65f)),
         modifier = modifier
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             Text(
                 text = value,
-                style = MaterialTheme.typography.titleMedium,
+                style = MaterialTheme.typography.titleLarge,
                 color = accent,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1
@@ -2287,7 +2420,7 @@ private fun WorkspaceMetricCell(
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelSmall,
-                color = Color(0xFF94A3B8),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -2296,37 +2429,54 @@ private fun WorkspaceMetricCell(
 }
 
 @Composable
-private fun HomeQuickPill(
+private fun WorkspaceHubCard(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
+    subtitle: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-        modifier = modifier.heightIn(min = 60.dp)
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)),
+        modifier = modifier.heightIn(min = 64.dp)
     ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 9.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(19.dp)
-            )
-            Spacer(Modifier.height(4.dp))
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(19.dp)
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }
@@ -2681,210 +2831,6 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.findActivity()
     else -> null
-}
-
-@Composable
-private fun EdgeSwipeNavigationContainer(
-    canGoBack: Boolean,
-    canGoForward: Boolean,
-    onGoBack: () -> Unit,
-    onGoForward: () -> Unit,
-    modifier: Modifier = Modifier,
-    content: @Composable () -> Unit
-) {
-    val density = LocalDensity.current
-    val edgeZonePx = with(density) { 26.dp.toPx() }
-    val triggerPx = with(density) { 64.dp.toPx() }
-    val slopPx = with(density) { 10.dp.toPx() }
-    var containerWidthPx by remember { mutableFloatStateOf(0f) }
-    var swipeDirection by remember { mutableStateOf(0) } // -1 = back (left edge), +1 = forward (right edge)
-    var dragDistancePx by remember { mutableFloatStateOf(0f) }
-
-    Box(
-        modifier = modifier
-            .onSizeChanged { containerWidthPx = it.width.toFloat() }
-            .pointerInput(canGoBack, canGoForward, containerWidthPx) {
-                if (containerWidthPx <= 0f || (!canGoBack && !canGoForward)) {
-                    swipeDirection = 0
-                    dragDistancePx = 0f
-                    return@pointerInput
-                }
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                    val startX = down.position.x
-                    val startY = down.position.y
-                    val startsLeft = startX <= edgeZonePx && canGoBack
-                    val startsRight = startX >= (containerWidthPx - edgeZonePx) && canGoForward
-                    if (!startsLeft && !startsRight) return@awaitEachGesture
-
-                    var activeDir = 0
-                    var localDist = 0f
-                    while (true) {
-                        val event = awaitPointerEvent(pass = PointerEventPass.Initial)
-                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                        if (!change.pressed) {
-                            if (activeDir == -1 && localDist >= triggerPx) {
-                                onGoBack()
-                            } else if (activeDir == 1 && localDist >= triggerPx) {
-                                onGoForward()
-                            }
-                            swipeDirection = 0
-                            dragDistancePx = 0f
-                            break
-                        }
-                        val dx = change.position.x - startX
-                        val dy = kotlin.math.abs(change.position.y - startY)
-                        if (activeDir == 0) {
-                            if (startsLeft && dx > slopPx && dx > dy * 1.3f) {
-                                activeDir = -1
-                            } else if (startsRight && -dx > slopPx && -dx > dy * 1.3f) {
-                                activeDir = 1
-                            } else if (dy > slopPx * 1.5f) {
-                                break
-                            }
-                        }
-                        if (activeDir != 0) {
-                            localDist = if (activeDir == -1) dx.coerceIn(0f, triggerPx * 1.4f) else (-dx).coerceIn(0f, triggerPx * 1.4f)
-                            swipeDirection = activeDir
-                            dragDistancePx = localDist
-                            change.consume()
-                        }
-                    }
-                }
-            }
-    ) {
-        content()
-
-        if (swipeDirection != 0 && dragDistancePx > 8f) {
-            val progress = (dragDistancePx / triggerPx).coerceIn(0f, 1f)
-            val isBack = swipeDirection == -1
-            val isArmed = progress >= 1f
-            Surface(
-                shape = CircleShape,
-                tonalElevation = 6.dp,
-                shadowElevation = 6.dp,
-                color = if (isArmed) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, if (isArmed) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline),
-                modifier = Modifier
-                    .align(if (isBack) Alignment.CenterStart else Alignment.CenterEnd)
-                    .padding(horizontal = 12.dp)
-                    .graphicsLayer {
-                        translationX = if (isBack) (progress * 18f) else -(progress * 18f)
-                        alpha = 0.45f + 0.55f * progress
-                        scaleX = 0.88f + 0.14f * progress
-                        scaleY = 0.88f + 0.14f * progress
-                    }
-                    .size(44.dp)
-                    .testTag("edge_swipe_nav_indicator")
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = if (isBack) Icons.AutoMirrored.Outlined.ArrowBack else Icons.AutoMirrored.Outlined.ArrowForward,
-                        contentDescription = if (isBack) "Swipe back" else "Swipe forward",
-                        tint = if (isArmed) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun GeckoPullToRefreshContainer(
-    canPullToRefresh: Boolean,
-    isRefreshing: Boolean,
-    onRefresh: () -> Unit,
-    modifier: Modifier = Modifier,
-    content: @Composable () -> Unit
-) {
-    val density = LocalDensity.current
-    val triggerPx = with(density) { 84.dp.toPx() }
-    val slopPx = with(density) { 14.dp.toPx() }
-    var pullDistancePx by remember { mutableFloatStateOf(0f) }
-
-    Box(
-        modifier = modifier.pointerInput(canPullToRefresh) {
-            if (!canPullToRefresh) {
-                pullDistancePx = 0f
-                return@pointerInput
-            }
-            awaitEachGesture {
-                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                val startX = down.position.x
-                val startY = down.position.y
-                var pulling = false
-                var localDrag = 0f
-
-                while (true) {
-                    val event = awaitPointerEvent(pass = PointerEventPass.Initial)
-                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                    if (!change.pressed) {
-                        if (pulling && localDrag >= triggerPx) {
-                            onRefresh()
-                        }
-                        pullDistancePx = 0f
-                        break
-                    }
-                    val dx = kotlin.math.abs(change.position.x - startX)
-                    val dy = change.position.y - startY
-                    if (!pulling) {
-                        if (dy > slopPx && dy > dx * 1.6f) {
-                            pulling = true
-                        } else if (dy < -slopPx || dx > slopPx) {
-                            // User is scrolling down the page or swiping horizontally; hands off.
-                            break
-                        }
-                    }
-                    if (pulling) {
-                        localDrag = (dy * 0.55f).coerceIn(0f, triggerPx * 1.25f)
-                        pullDistancePx = localDrag
-                    }
-                }
-            }
-        }
-    ) {
-        content()
-
-        val progress = (pullDistancePx / triggerPx).coerceIn(0f, 1f)
-        if (pullDistancePx > 8f || isRefreshing) {
-            val offsetY = if (pullDistancePx > 8f) pullDistancePx * 0.55f else 0f
-            Surface(
-                shape = CircleShape,
-                tonalElevation = 4.dp,
-                shadowElevation = 4.dp,
-                color = MaterialTheme.colorScheme.surface,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 10.dp)
-                    .graphicsLayer {
-                        translationY = offsetY
-                        alpha = if (pullDistancePx > 8f) (0.4f + 0.6f * progress) else 0.9f
-                    }
-                    .size(40.dp)
-                    .testTag("pull_to_refresh_indicator")
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    if (isRefreshing && pullDistancePx <= 8f) {
-                        CircularProgressIndicator(
-                            strokeWidth = 2.5.dp,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Outlined.Refresh,
-                            contentDescription = "Pull to refresh",
-                            tint = if (progress >= 1f) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier
-                                .size(22.dp)
-                                .graphicsLayer { rotationZ = progress * 240f }
-                        )
-                    }
-                }
-            }
-        }
-    }
 }
 
 @Composable

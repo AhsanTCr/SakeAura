@@ -113,8 +113,10 @@ import com.example.data.SignedInSiteRecord
 import com.example.data.SpeedProfile
 import com.example.data.StorageUsageBreakdown
 import com.example.data.TabsFilter
+import com.example.shield.DeviceProtectionStatus
 import com.example.shield.SearchEngine
 import com.example.shield.SheildlenzPolicyBridge
+import com.example.shield.StrictDnsProvider
 import com.example.updater.ReleaseMetadata
 import com.example.updater.UpdateState
 import java.text.DateFormat
@@ -1813,6 +1815,8 @@ fun SettingsSheet(
     hibernatedTabCount: Int,
     isLowRamDevice: Boolean,
     companionStatus: SheildlenzPolicyBridge.CompanionStatus,
+    deviceProtectionStatus: DeviceProtectionStatus,
+    packageName: String,
     updateState: UpdateState,
     onSignInGoogle: () -> Unit,
     onSyncAccountNow: () -> Unit,
@@ -1827,6 +1831,17 @@ fun SettingsSheet(
     onRemoveBlocklistDomain: (String) -> Unit,
     onAddAllowlistDomain: (String) -> Unit,
     onRemoveAllowlistDomain: (String) -> Unit,
+    onSetupPin: () -> Unit,
+    onChangePin: () -> Unit,
+    onRemovePin: () -> Unit,
+    onSetApkCooldownMinutes: (Int) -> Unit,
+    onAddSafeApkDomain: (String) -> Unit,
+    onRemoveSafeApkDomain: (String) -> Unit,
+    onSelectDnsProvider: (StrictDnsProvider) -> Unit,
+    onToggleDnsVpn: (Boolean) -> Unit,
+    onApplyStrictPolicies: () -> Unit,
+    onActivateDeviceAdmin: () -> Unit,
+    onCopyAdbCommand: (String) -> Unit,
     onClearBrowsingData: () -> Unit,
     onToggleBlockAutoplay: (Boolean) -> Unit,
     onToggleOpenSavedAsApp: (Boolean) -> Unit,
@@ -1914,6 +1929,25 @@ fun SettingsSheet(
                     onRemoveBlocklistDomain = onRemoveBlocklistDomain,
                     onAddAllowlistDomain = onAddAllowlistDomain,
                     onRemoveAllowlistDomain = onRemoveAllowlistDomain
+                )
+            }
+
+            item {
+                DeviceProtectionSettingsCard(
+                    packageName = packageName,
+                    preferences = preferences,
+                    protectionStatus = deviceProtectionStatus,
+                    onSetupPin = onSetupPin,
+                    onChangePin = onChangePin,
+                    onRemovePin = onRemovePin,
+                    onSetCooldownMinutes = onSetApkCooldownMinutes,
+                    onAddSafeApkDomain = onAddSafeApkDomain,
+                    onRemoveSafeApkDomain = onRemoveSafeApkDomain,
+                    onSelectDnsProvider = onSelectDnsProvider,
+                    onToggleDnsVpn = onToggleDnsVpn,
+                    onApplyStrictPolicies = onApplyStrictPolicies,
+                    onActivateDeviceAdmin = onActivateDeviceAdmin,
+                    onCopyCommand = onCopyAdbCommand
                 )
             }
 

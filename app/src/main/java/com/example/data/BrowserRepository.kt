@@ -11,6 +11,7 @@ import androidx.room.Room
 import android.net.Uri
 import com.example.shield.ProxyAndSafetyDetector
 import com.example.shield.SearchEngine
+import com.example.shield.StrictDnsProvider
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
@@ -108,9 +109,15 @@ data class BrowserPreferences(
     val signedInSites: List<SignedInSiteRecord> = emptyList(),
     val readerFontScale: Float = 1.0f,
     val readerTheme: ReaderTheme = ReaderTheme.AUTO,
+    val antiTamperPinHash: String = "",
+    val safeApkAllowlistDomains: Set<String> = emptySet(),
+    val apkCooldownMinutes: Int = 5,
+    val strictDnsProvider: StrictDnsProvider = StrictDnsProvider.CLEANBROWSING_ADULT,
     val blockedThreatCount: Int = 0,
     val blockedTrackerCount: Int = 0
-)
+) {
+    val isAntiTamperPinEnabled: Boolean get() = antiTamperPinHash.isNotBlank()
+}
 
 class BrowserRepository(private val context: Context) {
 
@@ -146,6 +153,10 @@ class BrowserRepository(private val context: Context) {
         val SIGNED_IN_SITES_JSON = stringPreferencesKey("signed_in_sites_json")
         val READER_FONT_SCALE = floatPreferencesKey("reader_font_scale")
         val READER_THEME = stringPreferencesKey("reader_theme")
+        val ANTI_TAMPER_PIN_HASH = stringPreferencesKey("anti_tamper_pin_hash")
+        val SAFE_APK_ALLOWLIST_JSON = stringPreferencesKey("safe_apk_allowlist_json")
+        val APK_COOLDOWN_MINUTES = intPreferencesKey("apk_cooldown_minutes")
+        val STRICT_DNS_PROVIDER = stringPreferencesKey("strict_dns_provider")
         val BLOCKED_COUNT = intPreferencesKey("blocked_threat_count")
         val BLOCKED_TRACKER_COUNT = intPreferencesKey("blocked_tracker_count")
     }
@@ -168,6 +179,11 @@ class BrowserRepository(private val context: Context) {
         val allowlist = parseDomainRulesJson(prefs[Keys.CUSTOM_ALLOWLIST_JSON])
         val blocklist = parseDomainRulesJson(prefs[Keys.CUSTOM_BLOCKLIST_JSON])
         val signedInSites = parseSignedInSitesJson(prefs[Keys.SIGNED_IN_SITES_JSON])
+        val safeApkAllowlist = parseDomainRulesJson(prefs[Keys.SAFE_APK_ALLOWLIST_JSON])
+        val apkCooldownMinutes = (prefs[Keys.APK_COOLDOWN_MINUTES] ?: 5).coerceIn(0, 60)
+        val dnsProviderName = prefs[Keys.STRICT_DNS_PROVIDER] ?: StrictDnsProvider.CLEANBROWSING_ADULT.name
+        val dnsProvider = runCatching { StrictDnsProvider.valueOf(dnsProviderName) }
+            .getOrDefault(StrictDnsProvider.CLEANBROWSING_ADULT)
         BrowserPreferences(
             searchEngine = engine,
             desktopModeByDefault = prefs[Keys.DESKTOP_MODE] ?: false,
@@ -188,6 +204,10 @@ class BrowserRepository(private val context: Context) {
             signedInSites = signedInSites,
             readerFontScale = readerFontScale,
             readerTheme = readerTheme,
+            antiTamperPinHash = prefs[Keys.ANTI_TAMPER_PIN_HASH].orEmpty(),
+            safeApkAllowlistDomains = safeApkAllowlist,
+            apkCooldownMinutes = apkCooldownMinutes,
+            strictDnsProvider = dnsProvider,
             blockedThreatCount = prefs[Keys.BLOCKED_COUNT] ?: 0,
             blockedTrackerCount = prefs[Keys.BLOCKED_TRACKER_COUNT] ?: 0
         )
@@ -394,6 +414,38 @@ class BrowserRepository(private val context: Context) {
 
     suspend fun setReaderTheme(theme: ReaderTheme) {
         context.sakeAuraPrefs.edit { it[Keys.READER_THEME] = theme.name }
+    }
+
+    suspend fun setAntiTamperPinHash(hash: String) {
+        context.sakeAuraPrefs.edit { it[Keys.ANTI_TAMPER_PIN_HASH] = hash }
+    }
+
+    suspend fun addSafeApkAllowlistDomain(raw: String): String? {
+        val normalized = ProxyAndSafetyDetector.normalizeDomainRule(raw) ?: return null
+        context.sakeAuraPrefs.edit { prefs ->
+            val current = parseDomainRulesJson(prefs[Keys.SAFE_APK_ALLOWLIST_JSON]).toMutableSet()
+            current.add(normalized)
+            prefs[Keys.SAFE_APK_ALLOWLIST_JSON] = serializeDomainRulesJson(current)
+        }
+        return normalized
+    }
+
+    suspend fun removeSafeApkAllowlistDomain(domain: String) {
+        val normalized = ProxyAndSafetyDetector.normalizeDomainRule(domain) ?: domain.trim().lowercase(Locale.US)
+        context.sakeAuraPrefs.edit { prefs ->
+            val updated = parseDomainRulesJson(prefs[Keys.SAFE_APK_ALLOWLIST_JSON]).toMutableSet().apply {
+                remove(normalized)
+            }
+            prefs[Keys.SAFE_APK_ALLOWLIST_JSON] = serializeDomainRulesJson(updated)
+        }
+    }
+
+    suspend fun setApkCooldownMinutes(minutes: Int) {
+        context.sakeAuraPrefs.edit { it[Keys.APK_COOLDOWN_MINUTES] = minutes.coerceIn(0, 60) }
+    }
+
+    suspend fun setStrictDnsProvider(provider: StrictDnsProvider) {
+        context.sakeAuraPrefs.edit { it[Keys.STRICT_DNS_PROVIDER] = provider.name }
     }
 
     suspend fun updateBookmark(id: Long, title: String, url: String) {

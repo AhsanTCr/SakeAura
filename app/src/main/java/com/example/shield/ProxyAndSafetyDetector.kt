@@ -10,6 +10,7 @@ enum class BlockCategory(val label: String) {
     ADULT_CONTENT("Adult Content"),
     GAMBLING("Gambling"),
     DOH_BYPASS("DNS-over-HTTPS Bypass"),
+    APP_INSTALLER_BYPASS("App / Browser Installer Blocked"),
     CUSTOM_RULE("Custom Blocklist")
 }
 
@@ -142,6 +143,195 @@ object ProxyAndSafetyDetector {
         "u", "url", "target", "dest", "destination", "cdurl", "proxy_url", "q", "link"
     )
 
+    private val NON_STANDALONE_INSTALLER_EXTENSIONS = listOf(
+        ".xapk", ".apks", ".apkm", ".aab", ".dex", ".jar"
+    )
+
+    private val BLOCKED_INSTALLER_EXTENSIONS = listOf(".apk") + NON_STANDALONE_INSTALLER_EXTENSIONS
+
+    private val BLOCKED_INSTALLER_MIMES = setOf(
+        "application/vnd.android.package-archive",
+        "application/vnd.android.app-bundle",
+        "application/x-apk",
+        "application/x-android-package-archive",
+        "application/java-archive"
+    )
+
+    private val BLOCKED_APK_STORE_HOSTS = setOf(
+        "apkmirror.com", "apkpure.com", "apkpure.net", "aptoide.com",
+        "uptodown.com", "apkcombo.com", "malavida.com", "happymod.com",
+        "apkdone.com", "apkbucket.net", "moddroid.com", "an1.com",
+        "liteapks.com", "f-droid.org", "apkmonk.com", "apkfollow.com",
+        "androidapksfree.com", "apkdl.in"
+    )
+
+    private val BLOCKED_BROWSER_INSTALLER_PATHS = listOf(
+        "mozilla.org/en-us/firefox",
+        "mozilla.org/firefox",
+        "brave.com/download",
+        "opera.com/download",
+        "opera.com/mobile",
+        "vivaldi.com/download",
+        "duckduckgo.com/app",
+        "torproject.org/download",
+        "kiwibrowser.com",
+        "chrome.google.com/webstore",
+        "play.google.com/store/apps"
+    )
+
+    /**
+     * Returns true for APK mirror stores, known browser download pages, and non-standalone
+     * archive formats (.xapk/.apks/.apkm/.aab/.dex/.jar) that are always hard-blocked and
+     * never eligible for the Safe APK quarantine gate.
+     */
+    fun isHardBlockedInstallerSource(url: String, fileName: String = ""): Boolean {
+        val lowerName = fileName.trim().lowercase(Locale.US)
+        if (lowerName.isNotBlank() && NON_STANDALONE_INSTALLER_EXTENSIONS.any { lowerName.endsWith(it) }) {
+            return true
+        }
+
+        val trimmedUrl = url.trim()
+        if (trimmedUrl.isBlank()) return false
+
+        val decodedUrl = runCatching { Uri.decode(trimmedUrl) }.getOrDefault(trimmedUrl).lowercase(Locale.US)
+        val parsed = runCatching { Uri.parse(trimmedUrl) }.getOrNull()
+        val host = parsed?.host.orEmpty().lowercase(Locale.US).removeSuffix(".").removePrefix("www.")
+
+        if (host == "github.com" && decodedUrl.contains("/ahsantcr/sakeaura")) {
+            return false
+        }
+        if (hostMatchesRule(host, BLOCKED_APK_STORE_HOSTS)) return true
+
+        val hostAndPath = decodedUrl
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .removePrefix("www.")
+            .substringBefore('?')
+            .substringBefore('#')
+        if (BLOCKED_BROWSER_INSTALLER_PATHS.any { hostAndPath.startsWith(it) }) {
+            return true
+        }
+
+        if (NON_STANDALONE_INSTALLER_EXTENSIONS.any { hostAndPath.endsWith(it) }) return true
+
+        if (parsed != null) {
+            val filenameParam = listOf("file", "filename", "name", "download")
+                .mapNotNull { key -> runCatching { parsed.getQueryParameter(key) }.getOrNull() }
+                .joinToString(" ")
+                .lowercase(Locale.US)
+            if (NON_STANDALONE_INSTALLER_EXTENSIONS.any { ext ->
+                    filenameParam.endsWith(ext) || filenameParam.contains("$ext ") || filenameParam.contains("$ext&")
+                }
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Returns true for standalone .apk downloads hosted outside hard-blocked mirror/browser
+     * sources so BrowserViewModel can route eligible candidates into private quarantine.
+     */
+    fun isStandaloneApkUrl(
+        url: String,
+        fileName: String = "",
+        contentType: String = ""
+    ): Boolean {
+        if (isHardBlockedInstallerSource(url, fileName)) return false
+
+        val cleanMime = contentType.substringBefore(';').trim().lowercase(Locale.US)
+        if (cleanMime == "application/vnd.android.package-archive" ||
+            cleanMime == "application/x-apk" ||
+            cleanMime == "application/x-android-package-archive"
+        ) {
+            return true
+        }
+
+        val lowerName = fileName.trim().lowercase(Locale.US)
+        if (lowerName.endsWith(".apk")) return true
+
+        val trimmedUrl = url.trim()
+        if (trimmedUrl.isBlank()) return false
+
+        val decodedUrl = runCatching { Uri.decode(trimmedUrl) }.getOrDefault(trimmedUrl).lowercase(Locale.US)
+        val pathWithoutQuery = decodedUrl.substringBefore('?').substringBefore('#')
+        if (pathWithoutQuery.endsWith(".apk")) return true
+
+        val parsed = runCatching { Uri.parse(trimmedUrl) }.getOrNull() ?: return false
+        val filenameParam = listOf("file", "filename", "name", "download")
+            .mapNotNull { key -> runCatching { parsed.getQueryParameter(key) }.getOrNull() }
+            .joinToString(" ")
+            .lowercase(Locale.US)
+        return filenameParam.endsWith(".apk") ||
+            filenameParam.contains(".apk ") ||
+            filenameParam.contains(".apk&")
+    }
+
+    fun isBlockedInstallerDownload(
+        url: String,
+        fileName: String = "",
+        contentType: String = ""
+    ): Boolean {
+        val cleanMime = contentType.substringBefore(';').trim().lowercase(Locale.US)
+        if (cleanMime in BLOCKED_INSTALLER_MIMES) return true
+
+        val lowerName = fileName.trim().lowercase(Locale.US)
+        if (lowerName.isNotBlank() && BLOCKED_INSTALLER_EXTENSIONS.any { lowerName.endsWith(it) }) {
+            return true
+        }
+
+        val trimmedUrl = url.trim()
+        if (trimmedUrl.isBlank()) return false
+
+        val decodedUrl = runCatching { Uri.decode(trimmedUrl) }.getOrDefault(trimmedUrl).lowercase(Locale.US)
+        val pathWithoutQuery = decodedUrl.substringBefore('?').substringBefore('#')
+        if (BLOCKED_INSTALLER_EXTENSIONS.any { pathWithoutQuery.endsWith(it) }) return true
+
+        val parsed = runCatching { Uri.parse(trimmedUrl) }.getOrNull()
+        val host = parsed?.host.orEmpty().lowercase(Locale.US).removeSuffix(".").removePrefix("www.")
+        if (hostMatchesRule(host, BLOCKED_APK_STORE_HOSTS)) return true
+
+        if (parsed != null) {
+            val filenameParam = listOf("file", "filename", "name", "download")
+                .mapNotNull { key -> runCatching { parsed.getQueryParameter(key) }.getOrNull() }
+                .joinToString(" ")
+                .lowercase(Locale.US)
+            if (BLOCKED_INSTALLER_EXTENSIONS.any { ext ->
+                    filenameParam.endsWith(ext) || filenameParam.contains("$ext ") || filenameParam.contains("$ext&")
+                }
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun isBlockedInstallerSourceUrl(host: String, decodedUrl: String): Boolean {
+        if (host.isBlank()) return false
+        val cleanHost = host.removePrefix("www.")
+        if (cleanHost == "github.com" && decodedUrl.contains("/ahsantcr/sakeaura")) {
+            return false
+        }
+        if (hostMatchesRule(cleanHost, BLOCKED_APK_STORE_HOSTS)) return true
+
+        val hostAndPath = decodedUrl
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .removePrefix("www.")
+            .substringBefore('?')
+            .substringBefore('#')
+        if (BLOCKED_BROWSER_INSTALLER_PATHS.any { hostAndPath.startsWith(it) }) {
+            return true
+        }
+
+        val pathOnly = hostAndPath.substringAfter('/', "")
+        if (pathOnly.isNotBlank() && BLOCKED_INSTALLER_EXTENSIONS.any { pathOnly.endsWith(it) }) {
+            return true
+        }
+        return false
+    }
+
     fun hostLooksLikeProxy(host: String): Boolean {
         val clean = host.lowercase(Locale.US).trim().removeSuffix(".")
         if (clean.isBlank() || LEGACY_INFRA_ALLOWLIST.any { clean == it || clean.endsWith(".$it") }) {
@@ -247,6 +437,15 @@ object ProxyAndSafetyDetector {
         // 2. Strict nudify / undress / explicit path & search query enforcement (always locked)
         if (STRICT_URL_AND_QUERY_REGEX.containsMatchIn(scrubbedForSafeWords)) {
             return SafetyCheckResult(true, BlockCategory.ADULT_CONTENT, host.ifBlank { "restricted-query" })
+        }
+
+        // 2b. App / alternative browser APK & mirror bypass protection (always locked)
+        if (isBlockedInstallerSourceUrl(host, decoded) || isBlockedInstallerDownload(url = trimmed)) {
+            return SafetyCheckResult(
+                true,
+                BlockCategory.APP_INSTALLER_BYPASS,
+                host.ifBlank { "installer-download" }
+            )
         }
 
         // 3. User-configured custom blocklist domains

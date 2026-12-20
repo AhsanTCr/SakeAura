@@ -768,8 +768,8 @@ fun AppearanceAndPrivacyCard(
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
 
             AtelierSwitchRow(
-                title = "Bottom address bar",
-                subtitle = "Places search bar near your thumb for one-handed use",
+                title = "Dock command bar at top",
+                subtitle = "Keep search capsule above the page instead of inside the bottom deck",
                 checked = preferences.bottomAddressBar,
                 onCheckedChange = onToggleBottomAddressBar,
                 switchTag = "settings_bottom_address_bar_switch"

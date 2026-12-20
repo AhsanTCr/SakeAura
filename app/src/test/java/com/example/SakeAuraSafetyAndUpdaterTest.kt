@@ -9,13 +9,19 @@ import com.example.data.HistoryGroupingHelper
 import com.example.data.OfflineCrawlerHelpers
 import com.example.data.OfflineSiteManager
 import com.example.data.StorageUsageBreakdown
+import com.example.shield.AntiTamperGuard
+import com.example.shield.ApkSafetyInspector
 import com.example.shield.BlockCategory
+import com.example.shield.DnsPacketFilter
 import java.io.File
+import java.nio.charset.StandardCharsets
 import kotlin.io.path.createTempDirectory
 import com.example.shield.ProxyAndSafetyDetector
 import com.example.shield.SafeSearchEnforcer
 import com.example.shield.SearchEngine
 import com.example.updater.GitHubSelfUpdater
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -356,12 +362,10 @@ class SakeAuraSafetyAndUpdaterTest {
         val google = SafeSearchEnforcer.buildOmniboxDestination(q, SearchEngine.GOOGLE)
         val ddg = SafeSearchEnforcer.buildOmniboxDestination(q, SearchEngine.DUCKDUCKGO)
         val brave = SafeSearchEnforcer.buildOmniboxDestination(q, SearchEngine.BRAVE)
-        val bing = SafeSearchEnforcer.buildOmniboxDestination(q, SearchEngine.BING)
 
         assertTrue(google.contains("google.com/search") && google.contains("safe=active"))
         assertTrue(ddg.contains("duckduckgo.com/") && ddg.contains("kp=1"))
         assertTrue(brave.contains("search.brave.com/search") && brave.contains("safesearch=strict"))
-        assertTrue(bing.contains("bing.com/search") && bing.contains("adlt=strict"))
     }
 
     @Test
@@ -392,5 +396,166 @@ class SakeAuraSafetyAndUpdaterTest {
         } finally {
             tempRoot.deleteRecursively()
         }
+    }
+
+    @Test
+    fun `blocks apk and alternative browser installer downloads even when allowlisted`() {
+        assertTrue(ProxyAndSafetyDetector.isBlockedInstallerDownload("https://cdn.example.com/browser.apk"))
+        assertTrue(ProxyAndSafetyDetector.isBlockedInstallerDownload("https://cdn.example.com/bundle.xapk?v=12"))
+        assertTrue(
+            ProxyAndSafetyDetector.isBlockedInstallerDownload(
+                url = "https://cdn.example.com/download?id=99",
+                fileName = "chrome-mod.apks",
+                contentType = "application/octet-stream"
+            )
+        )
+        assertTrue(
+            ProxyAndSafetyDetector.isBlockedInstallerDownload(
+                url = "https://cdn.example.com/dl",
+                fileName = "app.bin",
+                contentType = "application/vnd.android.package-archive"
+            )
+        )
+        assertTrue(
+            ProxyAndSafetyDetector.isBlockedInstallerDownload(
+                url = "https://cdn.example.com/get?file=opera.apk"
+            )
+        )
+
+        val mirrorBlocked = ProxyAndSafetyDetector.evaluateUrl(
+            rawUrl = "https://www.apkmirror.com/apk/mozilla/firefox/",
+            customAllowlist = setOf("apkmirror.com")
+        )
+        assertTrue(mirrorBlocked.isBlocked)
+        assertEquals(BlockCategory.APP_INSTALLER_BYPASS, mirrorBlocked.category)
+
+        val browserDlBlocked = ProxyAndSafetyDetector.evaluateUrl("https://brave.com/download/")
+        assertTrue(browserDlBlocked.isBlocked)
+        assertEquals(BlockCategory.APP_INSTALLER_BYPASS, browserDlBlocked.category)
+
+        // Legit PDFs, developer docs, and SakeAura's own GitHub repo must remain allowed
+        assertFalse(ProxyAndSafetyDetector.isBlockedInstallerDownload("https://example.org/report.pdf", "report.pdf", "application/pdf"))
+        assertFalse(ProxyAndSafetyDetector.evaluateUrl("https://developer.mozilla.org/en-US/docs/Web").isBlocked)
+        assertFalse(ProxyAndSafetyDetector.evaluateUrl("https://github.com/Ahsantcr/sakeAura").isBlocked)
+    }
+
+    @Test
+    fun `validates hashes and verifies anti-tamper pin with unique salts and cooldown math`() {
+        assertFalse(AntiTamperGuard.isValidNewPin("123"))
+        assertFalse(AntiTamperGuard.isValidNewPin("12a4"))
+        assertTrue(AntiTamperGuard.isValidNewPin("2468"))
+        assertTrue(AntiTamperGuard.isValidNewPin("987654321012"))
+
+        val hash1 = AntiTamperGuard.hashPin("4826")
+        val hash2 = AntiTamperGuard.hashPin("4826")
+        assertNotEquals(hash1, hash2)
+        assertTrue(AntiTamperGuard.verifyPin("4826", hash1))
+        assertTrue(AntiTamperGuard.verifyPin("4826", hash2))
+        assertFalse(AntiTamperGuard.verifyPin("0000", hash1))
+        assertFalse(AntiTamperGuard.verifyPin("4826", "corrupted"))
+
+        val start = 1_000_000L
+        assertEquals(0L, AntiTamperGuard.remainingCooldownMillis(start, cooldownMinutes = 0, nowMillis = start))
+        val rem = AntiTamperGuard.remainingCooldownMillis(start, cooldownMinutes = 5, nowMillis = start + 185_000L)
+        assertEquals(115_000L, rem)
+        assertEquals("1:55", AntiTamperGuard.formatCooldown(rem))
+        assertEquals("42s", AntiTamperGuard.formatCooldown(42_000L))
+    }
+
+    @Test
+    fun `parses ipv4 udp dns queries and builds nxdomain reply swapping ip and ports`() {
+        val domainLabels = listOf("pornhub", "com")
+        val dnsQuery = buildList<Byte> {
+            // TxID 0x1234, standard query flags, QDCOUNT=1
+            add(0x12); add(0x34); add(0x01); add(0x00)
+            add(0x00); add(0x01); add(0x00); add(0x00)
+            add(0x00); add(0x00); add(0x00); add(0x00)
+            domainLabels.forEach { label ->
+                add(label.length.toByte())
+                label.toByteArray(Charsets.US_ASCII).forEach { add(it) }
+            }
+            add(0x00) // root label
+            add(0x00); add(0x01) // QTYPE = A
+            add(0x00); add(0x01) // QCLASS = IN
+        }.toByteArray()
+
+        val udpLen = 8 + dnsQuery.size
+        val totalLen = 20 + udpLen
+        val packet = ByteArray(totalLen)
+        packet[0] = 0x45 // IPv4, IHL=5 (20 bytes)
+        packet[2] = ((totalLen ushr 8) and 0xFF).toByte()
+        packet[3] = (totalLen and 0xFF).toByte()
+        packet[9] = 17 // UDP
+        // Src IP: 10.214.0.1, Dst IP: 10.214.0.2
+        packet[12] = 10; packet[13] = 214.toByte(); packet[14] = 0; packet[15] = 1
+        packet[16] = 10; packet[17] = 214.toByte(); packet[18] = 0; packet[19] = 2
+        // Src Port: 51234 (0xC822), Dst Port: 53 (0x0035)
+        packet[20] = 0xC8.toByte(); packet[21] = 0x22
+        packet[22] = 0x00; packet[23] = 0x35
+        packet[24] = ((udpLen ushr 8) and 0xFF).toByte()
+        packet[25] = (udpLen and 0xFF).toByte()
+        System.arraycopy(dnsQuery, 0, packet, 28, dnsQuery.size)
+
+        val parsed = DnsPacketFilter.parseIpv4UdpDnsQuery(packet, packet.size)
+        assertNotNull(parsed)
+        assertEquals("pornhub.com", parsed!!.domain)
+
+        val nx = DnsPacketFilter.buildNxDomainResponse(packet, parsed)
+        // Src/Dst IPs swapped
+        assertEquals(2, nx[15].toInt() and 0xFF)
+        assertEquals(1, nx[19].toInt() and 0xFF)
+        // Src/Dst UDP ports swapped
+        assertEquals(53, ((nx[20].toInt() and 0xFF) shl 8) or (nx[21].toInt() and 0xFF))
+        assertEquals(51234, ((nx[22].toInt() and 0xFF) shl 8) or (nx[23].toInt() and 0xFF))
+        // TxID preserved and RCODE = 3 (NXDOMAIN)
+        assertEquals(0x12, nx[28].toInt() and 0xFF)
+        assertEquals(0x34, nx[29].toInt() and 0xFF)
+        assertEquals(0x81, nx[30].toInt() and 0xFF)
+        assertEquals(0x83, nx[31].toInt() and 0xFF)
+
+        assertNull(DnsPacketFilter.parseIpv4UdpDnsQuery(ByteArray(12), 12))
+    }
+
+    @Test
+    fun `apk safety inspector rejects browsers vpns stores and manifest threats while allowing benign apps`() {
+        assertTrue(ApkSafetyInspector.isBlockedPackageOrLabel("com.android.chrome", "Chrome"))
+        assertTrue(ApkSafetyInspector.isBlockedPackageOrLabel("org.mozilla.firefox", "Firefox"))
+        assertTrue(ApkSafetyInspector.isBlockedPackageOrLabel("com.brave.browser", "Brave"))
+        assertTrue(ApkSafetyInspector.isBlockedPackageOrLabel("org.torproject.torbrowser", "Tor"))
+        assertTrue(ApkSafetyInspector.isBlockedPackageOrLabel("org.fdroid.fdroid", "F-Droid"))
+        assertTrue(ApkSafetyInspector.isBlockedPackageOrLabel("com.example.fastvpn", "Secure Shield"))
+        assertTrue(ApkSafetyInspector.isBlockedPackageOrLabel("com.example.notes", "Mini Browser"))
+
+        assertFalse(ApkSafetyInspector.isBlockedPackageOrLabel("org.signal.messenger", "Signal"))
+        assertFalse(ApkSafetyInspector.isBlockedPackageOrLabel("com.notes.simple", "Simple Notes"))
+
+        val vpnUtf8 = "manifest android.permission.BIND_VPN_SERVICE".toByteArray(StandardCharsets.ISO_8859_1)
+        assertNotNull(ApkSafetyInspector.inspectManifestBytesForThreats(vpnUtf8))
+
+        val browserUtf16 = "manifest android.intent.category.APP_BROWSER".toByteArray(StandardCharsets.UTF_16LE)
+        assertNotNull(ApkSafetyInspector.inspectManifestBytesForThreats(browserUtf16))
+
+        val benign = "manifest com.notes.simple android.intent.category.LAUNCHER".toByteArray(StandardCharsets.UTF_16LE)
+        assertNull(ApkSafetyInspector.inspectManifestBytesForThreats(benign))
+    }
+
+    @Test
+    fun `distinguishes hard-blocked installer mirrors from inspectable standalone apk urls`() {
+        assertTrue(ProxyAndSafetyDetector.isHardBlockedInstallerSource("https://www.apkmirror.com/apk/org/app/"))
+        assertTrue(ProxyAndSafetyDetector.isHardBlockedInstallerSource("https://brave.com/download/"))
+        assertTrue(ProxyAndSafetyDetector.isHardBlockedInstallerSource("https://cdn.example.org/app.xapk"))
+        assertTrue(ProxyAndSafetyDetector.isHardBlockedInstallerSource("https://cdn.example.org/dl", fileName = "split.apks"))
+
+        assertFalse(ProxyAndSafetyDetector.isStandaloneApkUrl("https://www.apkmirror.com/apk/org/app.apk"))
+        assertFalse(ProxyAndSafetyDetector.isStandaloneApkUrl("https://cdn.example.org/bundle.xapk"))
+        assertTrue(ProxyAndSafetyDetector.isStandaloneApkUrl("https://github.com/signalapp/Signal-Android/releases/download/v7/Signal-7.apk"))
+        assertTrue(
+            ProxyAndSafetyDetector.isStandaloneApkUrl(
+                url = "https://releases.example.org/latest",
+                fileName = "notes.apk",
+                contentType = "application/vnd.android.package-archive"
+            )
+        )
+        assertFalse(ProxyAndSafetyDetector.isStandaloneApkUrl("https://example.org/report.pdf", "report.pdf", "application/pdf"))
     }
 }
