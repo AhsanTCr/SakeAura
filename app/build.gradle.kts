@@ -16,8 +16,8 @@ android {
     applicationId = "com.ahsantcr.sakeaura"
     minSdk = 24
     targetSdk = 36
-    versionCode = 7
-    versionName = "1.07"
+    versionCode = 8
+    versionName = "1.08"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
