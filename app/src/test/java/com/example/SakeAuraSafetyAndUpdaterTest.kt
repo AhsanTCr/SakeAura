@@ -1,5 +1,7 @@
 package com.example
 
+import com.example.data.ApkScanLogEntry
+import com.example.data.ApkScanOutcome
 import com.example.data.BookmarkEntity
 import com.example.data.BookmarksHtmlCodec
 import com.example.data.BrowserRepository
@@ -12,6 +14,8 @@ import com.example.data.StorageUsageBreakdown
 import com.example.shield.AntiTamperGuard
 import com.example.shield.ApkSafetyInspector
 import com.example.shield.BlockCategory
+import com.example.shield.DnsBlockedLogBuffer
+import com.example.shield.DnsBlockedLogEntry
 import com.example.shield.DnsPacketFilter
 import java.io.File
 import java.nio.charset.StandardCharsets
@@ -557,5 +561,66 @@ class SakeAuraSafetyAndUpdaterTest {
             )
         )
         assertFalse(ProxyAndSafetyDetector.isStandaloneApkUrl("https://example.org/report.pdf", "report.pdf", "application/pdf"))
+    }
+
+    @Test
+    fun `enforces escalating anti-tamper pin lockout delays`() {
+        assertEquals(0L, AntiTamperGuard.computePinLockoutDurationMillis(0))
+        assertEquals(0L, AntiTamperGuard.computePinLockoutDurationMillis(2))
+        assertEquals(30_000L, AntiTamperGuard.computePinLockoutDurationMillis(3))
+        assertEquals(2 * 60_000L, AntiTamperGuard.computePinLockoutDurationMillis(5))
+        assertEquals(10 * 60_000L, AntiTamperGuard.computePinLockoutDurationMillis(7))
+        assertEquals(30 * 60_000L, AntiTamperGuard.computePinLockoutDurationMillis(9))
+
+        assertEquals(15_000L, AntiTamperGuard.remainingPinLockoutMillis(100_000L, 85_000L))
+        assertEquals(0L, AntiTamperGuard.remainingPinLockoutMillis(100_000L, 120_000L))
+        assertEquals(0L, AntiTamperGuard.remainingPinLockoutMillis(0L, 85_000L))
+    }
+
+    @Test
+    fun `deduplicates caps and round-trips dns blocked logs and apk scan logs`() {
+        val e1 = DnsBlockedLogEntry("pornhub.com", "Adult Content", 10_000L)
+        val e1Dup = DnsBlockedLogEntry("pornhub.com", "Adult Content", 11_500L)
+        val e2 = DnsBlockedLogEntry("fastproxy.win", "Hidden Proxy / Unblocker", 12_000L)
+        val e1Later = DnsBlockedLogEntry("pornhub.com", "Adult Content", 15_000L)
+
+        var dnsLogs = DnsBlockedLogBuffer.prependBounded(emptyList(), e1, maxEntries = 3)
+        dnsLogs = DnsBlockedLogBuffer.prependBounded(dnsLogs, e1Dup, maxEntries = 3)
+        assertEquals(1, dnsLogs.size)
+        dnsLogs = DnsBlockedLogBuffer.prependBounded(dnsLogs, e2, maxEntries = 3)
+        dnsLogs = DnsBlockedLogBuffer.prependBounded(dnsLogs, e1Later, maxEntries = 3)
+        assertEquals(3, dnsLogs.size)
+        assertEquals("pornhub.com", dnsLogs[0].domain)
+        assertEquals(15_000L, dnsLogs[0].timestampMillis)
+
+        val roundTripDns = BrowserRepository.parseDnsBlockedLogsJson(
+            BrowserRepository.serializeDnsBlockedLogsJson(dnsLogs)
+        )
+        assertEquals(dnsLogs, roundTripDns)
+
+        val apkLogs = listOf(
+            ApkScanLogEntry(
+                fileName = "Signal-7.apk",
+                packageName = "org.signal.messenger",
+                appLabel = "Signal",
+                outcome = ApkScanOutcome.RELEASED_INSTALL,
+                reason = "Approved & released for install",
+                sha256Short = "ABCDEF1234567890",
+                timestampMillis = 20_000L
+            ),
+            ApkScanLogEntry(
+                fileName = "mystery.apk",
+                packageName = "com.example.vpn",
+                appLabel = "",
+                outcome = ApkScanOutcome.REJECTED_DELETED,
+                reason = "Blocked VPN service",
+                sha256Short = "",
+                timestampMillis = 19_000L
+            )
+        )
+        val roundTripApk = BrowserRepository.parseApkScanLogsJson(
+            BrowserRepository.serializeApkScanLogsJson(apkLogs)
+        )
+        assertEquals(apkLogs, roundTripApk)
     }
 }

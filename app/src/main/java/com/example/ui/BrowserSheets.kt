@@ -114,6 +114,7 @@ import com.example.data.SpeedProfile
 import com.example.data.StorageUsageBreakdown
 import com.example.data.TabsFilter
 import com.example.shield.DeviceProtectionStatus
+import com.example.shield.DnsBlockedLogEntry
 import com.example.shield.SearchEngine
 import com.example.shield.SheildlenzPolicyBridge
 import com.example.shield.StrictDnsProvider
@@ -1816,6 +1817,7 @@ fun SettingsSheet(
     isLowRamDevice: Boolean,
     companionStatus: SheildlenzPolicyBridge.CompanionStatus,
     deviceProtectionStatus: DeviceProtectionStatus,
+    dnsBlockedLogs: List<DnsBlockedLogEntry>,
     packageName: String,
     updateState: UpdateState,
     onSignInGoogle: () -> Unit,
@@ -1837,8 +1839,11 @@ fun SettingsSheet(
     onSetApkCooldownMinutes: (Int) -> Unit,
     onAddSafeApkDomain: (String) -> Unit,
     onRemoveSafeApkDomain: (String) -> Unit,
+    onClearApkScanLogs: () -> Unit,
     onSelectDnsProvider: (StrictDnsProvider) -> Unit,
     onToggleDnsVpn: (Boolean) -> Unit,
+    onToggleDnsAutoStart: (Boolean) -> Unit,
+    onClearDnsBlockedLogs: () -> Unit,
     onApplyStrictPolicies: () -> Unit,
     onActivateDeviceAdmin: () -> Unit,
     onCopyAdbCommand: (String) -> Unit,
@@ -1937,14 +1942,18 @@ fun SettingsSheet(
                     packageName = packageName,
                     preferences = preferences,
                     protectionStatus = deviceProtectionStatus,
+                    dnsBlockedLogs = dnsBlockedLogs,
                     onSetupPin = onSetupPin,
                     onChangePin = onChangePin,
                     onRemovePin = onRemovePin,
                     onSetCooldownMinutes = onSetApkCooldownMinutes,
                     onAddSafeApkDomain = onAddSafeApkDomain,
                     onRemoveSafeApkDomain = onRemoveSafeApkDomain,
+                    onClearApkScanLogs = onClearApkScanLogs,
                     onSelectDnsProvider = onSelectDnsProvider,
                     onToggleDnsVpn = onToggleDnsVpn,
+                    onToggleDnsAutoStart = onToggleDnsAutoStart,
+                    onClearDnsBlockedLogs = onClearDnsBlockedLogs,
                     onApplyStrictPolicies = onApplyStrictPolicies,
                     onActivateDeviceAdmin = onActivateDeviceAdmin,
                     onCopyCommand = onCopyAdbCommand

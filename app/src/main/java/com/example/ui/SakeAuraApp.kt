@@ -152,9 +152,11 @@ import com.example.data.SignedInSiteRecord
 import com.example.data.readBootBottomAddressBar
 import com.example.data.readBootLockIncognito
 import com.example.data.readBootThemeMode
+import com.example.browser.PinVerificationResult
 import android.net.VpnService
 import com.example.shield.AntiTamperGuard
 import com.example.shield.DevicePolicyHelper
+import com.example.shield.SakeAuraDnsVpnService
 import com.example.shield.SearchEngine
 import com.example.updater.UpdateState
 import kotlinx.coroutines.launch
@@ -181,6 +183,10 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
     val contentPermRequest by viewModel.contentPermissionRequest.collectAsStateWithLifecycle()
     val deviceProtectionStatus by viewModel.deviceProtectionStatus.collectAsStateWithLifecycle()
     val pendingApkGate by viewModel.pendingApkGate.collectAsStateWithLifecycle()
+    val liveDnsBlockedLogs by SakeAuraDnsVpnService.recentBlockedLogs.collectAsStateWithLifecycle()
+    val effectiveDnsBlockedLogs = remember(liveDnsBlockedLogs, preferences.dnsBlockedLogs) {
+        if (liveDnsBlockedLogs.isNotEmpty()) liveDnsBlockedLogs else preferences.dnsBlockedLogs
+    }
 
     var activeSheet by remember { mutableStateOf(ActiveSheet.NONE) }
     var showAddShortcutDialog by remember { mutableStateOf(false) }
@@ -189,6 +195,7 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
     var pinDialogMode by remember { mutableStateOf<PinDialogMode?>(null) }
     var pinDialogReason by remember { mutableStateOf("") }
     var pinDialogError by remember { mutableStateOf<String?>(null) }
+    var pinDialogLockedUntilMillis by remember { mutableStateOf(0L) }
     var pendingPinCallback by remember { mutableStateOf<((String) -> Unit)?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
     val uiScope = rememberCoroutineScope()
@@ -334,6 +341,7 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
         pinDialogMode = PinDialogMode.SETUP
         pinDialogReason = "Choose a 4–12 digit PIN to protect Safe APK unlocks, domain rules, and DNS controls."
         pinDialogError = null
+        pinDialogLockedUntilMillis = 0L
         pendingPinCallback = { newPin ->
             if (AntiTamperGuard.isValidNewPin(newPin) && viewModel.setAntiTamperPin(newPin)) {
                 pinDialogMode = null
@@ -351,13 +359,29 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
             pinDialogMode = PinDialogMode.VERIFY
             pinDialogReason = reason
             pinDialogError = null
+            pinDialogLockedUntilMillis = preferences.pinLockedUntilMillis
             pendingPinCallback = { entered ->
-                if (viewModel.verifyAntiTamperPin(entered)) {
-                    pinDialogMode = null
-                    pendingPinCallback = null
-                    action()
-                } else {
-                    pinDialogError = "Incorrect PIN"
+                when (val result = viewModel.verifyAntiTamperPinWithLockout(entered)) {
+                    is PinVerificationResult.Success -> {
+                        pinDialogMode = null
+                        pinDialogError = null
+                        pinDialogLockedUntilMillis = 0L
+                        pendingPinCallback = null
+                        action()
+                    }
+                    is PinVerificationResult.LockedOut -> {
+                        pinDialogLockedUntilMillis = result.lockedUntilMillis
+                        pinDialogError = null
+                    }
+                    is PinVerificationResult.Failed -> {
+                        pinDialogLockedUntilMillis = result.lockedUntilMillis
+                        pinDialogError = if (result.lockedUntilMillis > 0L) {
+                            null
+                        } else {
+                            val left = (3 - result.attempts).coerceAtLeast(1)
+                            "Incorrect PIN ($left more before lockout)"
+                        }
+                    }
                 }
             }
         }
@@ -850,6 +874,7 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
             isLowRamDevice = viewModel.isLowRamDevice,
             companionStatus = uiState.companionStatus,
             deviceProtectionStatus = deviceProtectionStatus,
+            dnsBlockedLogs = effectiveDnsBlockedLogs,
             packageName = context.packageName,
             updateState = updateState,
             onSignInGoogle = { viewModel.signInWithGoogle(context) },
@@ -924,6 +949,11 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
                     viewModel.removeSafeApkAllowlistDomain(domain)
                 }
             },
+            onClearApkScanLogs = {
+                runWithAntiTamperPin("Enter your PIN to clear the APK scan history.") {
+                    viewModel.clearApkScanLogs()
+                }
+            },
             onSelectDnsProvider = viewModel::setStrictDnsProvider,
             onToggleDnsVpn = { enable ->
                 if (enable) {
@@ -937,6 +967,20 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
                     runWithAntiTamperPin("Enter your PIN to stop the device-wide DNS shield.") {
                         viewModel.stopDnsVpn()
                     }
+                }
+            },
+            onToggleDnsAutoStart = { enable ->
+                if (enable) {
+                    viewModel.setDnsVpnAutoStartEnabled(true)
+                } else {
+                    runWithAntiTamperPin("Enter your PIN to disable DNS shield auto-start on boot.") {
+                        viewModel.setDnsVpnAutoStartEnabled(false)
+                    }
+                }
+            },
+            onClearDnsBlockedLogs = {
+                runWithAntiTamperPin("Enter your PIN to clear the DNS blocked log.") {
+                    viewModel.clearDnsBlockedLogs()
                 }
             },
             onApplyStrictPolicies = viewModel::applyStrictDevicePolicies,
@@ -1026,6 +1070,7 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
             mode = mode,
             reasonText = pinDialogReason,
             errorMessage = pinDialogError,
+            lockedUntilMillis = pinDialogLockedUntilMillis,
             onSubmit = { entered ->
                 pendingPinCallback?.invoke(entered)
             },

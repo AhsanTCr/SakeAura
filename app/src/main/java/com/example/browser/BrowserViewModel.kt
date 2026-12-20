@@ -22,6 +22,8 @@ import com.example.data.OfflineSiteEntity
 import com.example.data.AppThemeMode
 import com.example.data.OfflineSiteManager
 import com.example.data.ReaderTheme
+import com.example.data.ApkScanLogEntry
+import com.example.data.ApkScanOutcome
 import com.example.data.SavedOfflinePage
 import com.example.data.SafeApkQuarantineManager
 import com.example.data.SpeedProfile
@@ -34,6 +36,8 @@ import com.example.shield.ApkSafetyInspector
 import com.example.shield.BlockCategory
 import com.example.shield.DevicePolicyHelper
 import com.example.shield.DeviceProtectionStatus
+import com.example.shield.DnsBlockedLogEntry
+import com.example.shield.DnsBootPrefs
 import com.example.shield.ProxyAndSafetyDetector
 import com.example.shield.SafeSearchEnforcer
 import com.example.shield.SakeAuraDnsVpnService
@@ -157,6 +161,12 @@ sealed class PendingApkGateState {
         val detectedAtMillis: Long = System.currentTimeMillis()
     ) : PendingApkGateState()
     data class Rejected(val rejected: ApkInspectionResult.Rejected) : PendingApkGateState()
+}
+
+sealed class PinVerificationResult {
+    data object Success : PinVerificationResult()
+    data class Failed(val attempts: Int, val lockedUntilMillis: Long) : PinVerificationResult()
+    data class LockedOut(val lockedUntilMillis: Long) : PinVerificationResult()
 }
 
 class BrowserViewModel(application: Application) : AndroidViewModel(application) {
@@ -305,6 +315,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             repository.preferences.collect { prefs ->
                 ProxyAndSafetyDetector.updateCustomRules(prefs.customAllowlistDomains, prefs.customBlocklistDomains)
                 GeckoEngineProvider.updateCustomDomainRules(prefs.customAllowlistDomains, prefs.customBlocklistDomains)
+                DnsBootPrefs.syncCustomRules(appContext, prefs.customAllowlistDomains, prefs.customBlocklistDomains)
+                DnsBootPrefs.saveProvider(appContext, prefs.strictDnsProvider)
+                if (prefs.dnsBlockedLogs.isNotEmpty()) {
+                    SakeAuraDnsVpnService.seedBlockedLogs(prefs.dnsBlockedLogs)
+                }
             }
         }
 
@@ -320,6 +335,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
         viewModelScope.launch {
             SakeAuraDnsVpnService.blockedQueriesCount.collect { refreshDeviceProtectionStatus() }
+        }
+        viewModelScope.launch {
+            SakeAuraDnsVpnService.recentBlockedLogs.collect { logs ->
+                if (logs.isNotEmpty()) {
+                    repository.saveDnsBlockedLogs(logs)
+                }
+            }
         }
         viewModelScope.launch {
             repository.preferences.collect { prefs ->
@@ -1944,9 +1966,29 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         return true
     }
 
-    fun verifyAntiTamperPin(pin: String): Boolean {
-        val stored = preferences.value.antiTamperPinHash
-        return stored.isNotBlank() && AntiTamperGuard.verifyPin(pin, stored)
+    fun verifyAntiTamperPinWithLockout(pin: String): PinVerificationResult {
+        val prefs = preferences.value
+        val now = System.currentTimeMillis()
+        val remaining = AntiTamperGuard.remainingPinLockoutMillis(prefs.pinLockedUntilMillis, now)
+        if (remaining > 0L) {
+            return PinVerificationResult.LockedOut(prefs.pinLockedUntilMillis)
+        }
+        val stored = prefs.antiTamperPinHash
+        if (stored.isNotBlank() && AntiTamperGuard.verifyPin(pin, stored)) {
+            if (prefs.failedPinAttempts > 0 || prefs.pinLockedUntilMillis > 0L) {
+                viewModelScope.launch {
+                    repository.recordPinLockoutState(failedAttempts = 0, lockedUntilMillis = 0L)
+                }
+            }
+            return PinVerificationResult.Success
+        }
+        val nextAttempts = prefs.failedPinAttempts + 1
+        val lockoutDuration = AntiTamperGuard.computePinLockoutDurationMillis(nextAttempts)
+        val lockedUntil = if (lockoutDuration > 0L) now + lockoutDuration else 0L
+        viewModelScope.launch {
+            repository.recordPinLockoutState(failedAttempts = nextAttempts, lockedUntilMillis = lockedUntil)
+        }
+        return PinVerificationResult.Failed(attempts = nextAttempts, lockedUntilMillis = lockedUntil)
     }
 
     fun removeAntiTamperPin() {
@@ -2006,10 +2048,36 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun setDnsVpnAutoStartEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setDnsVpnAutoStartEnabled(enabled)
+            _toastEvents.tryEmit(
+                if (enabled) "DNS shield will auto-start on boot"
+                else "DNS shield auto-start disabled"
+            )
+        }
+    }
+
+    fun clearDnsBlockedLogs() {
+        SakeAuraDnsVpnService.clearBlockedLogs()
+        viewModelScope.launch {
+            repository.clearDnsBlockedLogs()
+            _toastEvents.tryEmit("DNS blocked log cleared")
+        }
+    }
+
+    fun clearApkScanLogs() {
+        viewModelScope.launch {
+            repository.clearApkScanLogs()
+            _toastEvents.tryEmit("APK scan history cleared")
+        }
+    }
+
     fun onDnsVpnConsentResult(granted: Boolean) {
         if (granted) {
+            viewModelScope.launch { repository.setDnsVpnAutoStartEnabled(true) }
             SakeAuraDnsVpnService.start(appContext, preferences.value.strictDnsProvider)
-            _toastEvents.tryEmit("Device-wide DNS shield started")
+            _toastEvents.tryEmit("Device-wide DNS shield started (auto-starts on boot)")
         } else {
             _toastEvents.tryEmit("VPN permission denied — DNS shield not started")
         }
@@ -2017,6 +2085,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun stopDnsVpn() {
+        viewModelScope.launch { repository.setDnsVpnAutoStartEnabled(false) }
         SakeAuraDnsVpnService.stop(appContext)
         _toastEvents.tryEmit("Device-wide DNS shield stopped")
         refreshDeviceProtectionStatus()
@@ -2063,6 +2132,17 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 pageReferer = pageReferer
             )) {
                 is ApkInspectionResult.Safe -> {
+                    repository.appendApkScanLog(
+                        ApkScanLogEntry(
+                            fileName = result.fileName,
+                            packageName = result.packageName,
+                            appLabel = result.appLabel,
+                            outcome = ApkScanOutcome.SAFE_PASSED,
+                            reason = "Passed manifest & package checks",
+                            sha256Short = result.sha256Short,
+                            timestampMillis = System.currentTimeMillis()
+                        )
+                    )
                     _pendingApkGate.value = PendingApkGateState.SafeReady(
                         safe = result,
                         detectedAtMillis = System.currentTimeMillis()
@@ -2070,6 +2150,17 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 }
                 is ApkInspectionResult.Rejected -> {
                     repository.incrementBlockedThreatCount()
+                    repository.appendApkScanLog(
+                        ApkScanLogEntry(
+                            fileName = result.fileName,
+                            packageName = result.packageName.orEmpty(),
+                            appLabel = "",
+                            outcome = ApkScanOutcome.REJECTED_DELETED,
+                            reason = result.reason,
+                            sha256Short = "",
+                            timestampMillis = System.currentTimeMillis()
+                        )
+                    )
                     _pendingApkGate.value = PendingApkGateState.Rejected(result)
                 }
             }
@@ -2082,6 +2173,17 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             SafeApkQuarantineManager.releaseVerifiedApkToDownloadsAndPrompt(appContext, current.safe)
                 .onSuccess { releasedName ->
+                    repository.appendApkScanLog(
+                        ApkScanLogEntry(
+                            fileName = current.safe.fileName,
+                            packageName = current.safe.packageName,
+                            appLabel = current.safe.appLabel,
+                            outcome = ApkScanOutcome.RELEASED_INSTALL,
+                            reason = "Approved & released for install",
+                            sha256Short = current.safe.sha256Short,
+                            timestampMillis = System.currentTimeMillis()
+                        )
+                    )
                     _toastEvents.tryEmit("Verified APK ready to install: $releasedName")
                 }
                 .onFailure { err ->

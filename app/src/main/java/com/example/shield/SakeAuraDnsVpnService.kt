@@ -61,6 +61,81 @@ data class ParsedDnsQuery(
     val questionEndOffset: Int
 )
 
+data class DnsBlockedLogEntry(
+    val domain: String,
+    val categoryLabel: String,
+    val timestampMillis: Long
+)
+
+object DnsBlockedLogBuffer {
+    const val MAX_ENTRIES = 60
+    private const val DEDUPE_WINDOW_MS = 3_000L
+
+    fun prependBounded(
+        existing: List<DnsBlockedLogEntry>,
+        entry: DnsBlockedLogEntry,
+        maxEntries: Int = MAX_ENTRIES
+    ): List<DnsBlockedLogEntry> {
+        val recentDup = existing.firstOrNull {
+            it.domain.equals(entry.domain, ignoreCase = true) &&
+                (entry.timestampMillis - it.timestampMillis) in 0L..DEDUPE_WINDOW_MS
+        }
+        if (recentDup != null) return existing
+        return (listOf(entry) + existing).take(maxEntries)
+    }
+}
+
+object DnsBootPrefs {
+    private const val PREF_NAME = "sakeaura_dns_boot"
+    private const val KEY_AUTO_START = "dns_vpn_auto_start"
+    private const val KEY_PROVIDER = "dns_provider"
+    private const val KEY_BLOCKLIST = "dns_custom_blocklist"
+    private const val KEY_ALLOWLIST = "dns_custom_allowlist"
+
+    fun setAutoStart(context: Context, enabled: Boolean) {
+        context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AUTO_START, enabled)
+            .apply()
+    }
+
+    fun isAutoStartEnabled(context: Context): Boolean {
+        return context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AUTO_START, false)
+    }
+
+    fun saveProvider(context: Context, provider: StrictDnsProvider) {
+        context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_PROVIDER, provider.name)
+            .apply()
+    }
+
+    fun readProvider(context: Context): StrictDnsProvider {
+        val raw = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_PROVIDER, StrictDnsProvider.CLEANBROWSING_ADULT.name)
+        return runCatching { StrictDnsProvider.valueOf(raw ?: StrictDnsProvider.CLEANBROWSING_ADULT.name) }
+            .getOrDefault(StrictDnsProvider.CLEANBROWSING_ADULT)
+    }
+
+    fun syncCustomRules(context: Context, allowlist: Set<String>, blocklist: Set<String>) {
+        context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putStringSet(KEY_ALLOWLIST, allowlist.toSet())
+            .putStringSet(KEY_BLOCKLIST, blocklist.toSet())
+            .apply()
+    }
+
+    fun loadCustomRulesIntoDetector(context: Context) {
+        val sp = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val allow = sp.getStringSet(KEY_ALLOWLIST, emptySet()).orEmpty()
+        val block = sp.getStringSet(KEY_BLOCKLIST, emptySet()).orEmpty()
+        if (allow.isNotEmpty() || block.isNotEmpty()) {
+            ProxyAndSafetyDetector.updateCustomRules(allow, block)
+        }
+    }
+}
+
 object DnsPacketFilter {
 
     fun parseIpv4UdpDnsQuery(packet: ByteArray, length: Int): ParsedDnsQuery? {
@@ -241,9 +316,11 @@ class SakeAuraDnsVpnService : VpnService() {
                 return START_NOT_STICKY
             }
             else -> {
+                DnsBootPrefs.loadCustomRulesIntoDetector(applicationContext)
                 val providerName = intent?.getStringExtra(EXTRA_DNS_PROVIDER)
                 activeProvider = StrictDnsProvider.entries.firstOrNull { it.name == providerName }
-                    ?: StrictDnsProvider.CLEANBROWSING_ADULT
+                    ?: DnsBootPrefs.readProvider(applicationContext)
+                DnsBootPrefs.saveProvider(applicationContext, activeProvider)
                 startVpnTunnel()
                 return START_STICKY
             }
@@ -309,6 +386,15 @@ class SakeAuraDnsVpnService : VpnService() {
                         runCatching { output.write(nx) }
                     }
                     _blockedQueriesCount.value = _blockedQueriesCount.value + 1
+                    val entry = DnsBlockedLogEntry(
+                        domain = domain,
+                        categoryLabel = safety.category?.label ?: "Blocked",
+                        timestampMillis = System.currentTimeMillis()
+                    )
+                    _recentBlockedLogs.value = DnsBlockedLogBuffer.prependBounded(
+                        existing = _recentBlockedLogs.value,
+                        entry = entry
+                    )
                     continue
                 }
 
@@ -409,6 +495,19 @@ class SakeAuraDnsVpnService : VpnService() {
 
         private val _activeProviderState = MutableStateFlow(StrictDnsProvider.CLEANBROWSING_ADULT)
         val activeProviderState: StateFlow<StrictDnsProvider> = _activeProviderState.asStateFlow()
+
+        private val _recentBlockedLogs = MutableStateFlow<List<DnsBlockedLogEntry>>(emptyList())
+        val recentBlockedLogs: StateFlow<List<DnsBlockedLogEntry>> = _recentBlockedLogs.asStateFlow()
+
+        fun seedBlockedLogs(entries: List<DnsBlockedLogEntry>) {
+            if (_recentBlockedLogs.value.isEmpty() && entries.isNotEmpty()) {
+                _recentBlockedLogs.value = entries.take(DnsBlockedLogBuffer.MAX_ENTRIES)
+            }
+        }
+
+        fun clearBlockedLogs() {
+            _recentBlockedLogs.value = emptyList()
+        }
 
         fun start(context: Context, provider: StrictDnsProvider) {
             val intent = Intent(context, SakeAuraDnsVpnService::class.java).apply {

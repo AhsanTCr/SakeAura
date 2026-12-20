@@ -9,6 +9,9 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.room.Room
 import android.net.Uri
+import com.example.shield.DnsBlockedLogBuffer
+import com.example.shield.DnsBlockedLogEntry
+import com.example.shield.DnsBootPrefs
 import com.example.shield.ProxyAndSafetyDetector
 import com.example.shield.SearchEngine
 import com.example.shield.StrictDnsProvider
@@ -89,6 +92,22 @@ data class SignedInSiteRecord(
     val lastDetectedAt: Long
 )
 
+enum class ApkScanOutcome(val displayLabel: String) {
+    SAFE_PASSED("Passed"),
+    RELEASED_INSTALL("Released"),
+    REJECTED_DELETED("Rejected")
+}
+
+data class ApkScanLogEntry(
+    val fileName: String,
+    val packageName: String,
+    val appLabel: String,
+    val outcome: ApkScanOutcome,
+    val reason: String,
+    val sha256Short: String,
+    val timestampMillis: Long
+)
+
 data class BrowserPreferences(
     val searchEngine: SearchEngine = SearchEngine.GOOGLE,
     val desktopModeByDefault: Boolean = false,
@@ -110,9 +129,14 @@ data class BrowserPreferences(
     val readerFontScale: Float = 1.0f,
     val readerTheme: ReaderTheme = ReaderTheme.AUTO,
     val antiTamperPinHash: String = "",
+    val failedPinAttempts: Int = 0,
+    val pinLockedUntilMillis: Long = 0L,
     val safeApkAllowlistDomains: Set<String> = emptySet(),
     val apkCooldownMinutes: Int = 5,
     val strictDnsProvider: StrictDnsProvider = StrictDnsProvider.CLEANBROWSING_ADULT,
+    val dnsVpnAutoStartEnabled: Boolean = false,
+    val dnsBlockedLogs: List<DnsBlockedLogEntry> = emptyList(),
+    val apkScanLogs: List<ApkScanLogEntry> = emptyList(),
     val blockedThreatCount: Int = 0,
     val blockedTrackerCount: Int = 0
 ) {
@@ -154,9 +178,14 @@ class BrowserRepository(private val context: Context) {
         val READER_FONT_SCALE = floatPreferencesKey("reader_font_scale")
         val READER_THEME = stringPreferencesKey("reader_theme")
         val ANTI_TAMPER_PIN_HASH = stringPreferencesKey("anti_tamper_pin_hash")
+        val FAILED_PIN_ATTEMPTS = intPreferencesKey("failed_pin_attempts")
+        val PIN_LOCKED_UNTIL = stringPreferencesKey("pin_locked_until_millis")
         val SAFE_APK_ALLOWLIST_JSON = stringPreferencesKey("safe_apk_allowlist_json")
         val APK_COOLDOWN_MINUTES = intPreferencesKey("apk_cooldown_minutes")
         val STRICT_DNS_PROVIDER = stringPreferencesKey("strict_dns_provider")
+        val DNS_VPN_AUTO_START = booleanPreferencesKey("dns_vpn_auto_start")
+        val DNS_BLOCKED_LOGS_JSON = stringPreferencesKey("dns_blocked_logs_json")
+        val APK_SCAN_LOGS_JSON = stringPreferencesKey("apk_scan_logs_json")
         val BLOCKED_COUNT = intPreferencesKey("blocked_threat_count")
         val BLOCKED_TRACKER_COUNT = intPreferencesKey("blocked_tracker_count")
     }
@@ -184,6 +213,9 @@ class BrowserRepository(private val context: Context) {
         val dnsProviderName = prefs[Keys.STRICT_DNS_PROVIDER] ?: StrictDnsProvider.CLEANBROWSING_ADULT.name
         val dnsProvider = runCatching { StrictDnsProvider.valueOf(dnsProviderName) }
             .getOrDefault(StrictDnsProvider.CLEANBROWSING_ADULT)
+        val lockedUntilMillis = prefs[Keys.PIN_LOCKED_UNTIL]?.toLongOrNull() ?: 0L
+        val dnsBlockedLogs = parseDnsBlockedLogsJson(prefs[Keys.DNS_BLOCKED_LOGS_JSON])
+        val apkScanLogs = parseApkScanLogsJson(prefs[Keys.APK_SCAN_LOGS_JSON])
         BrowserPreferences(
             searchEngine = engine,
             desktopModeByDefault = prefs[Keys.DESKTOP_MODE] ?: false,
@@ -205,9 +237,14 @@ class BrowserRepository(private val context: Context) {
             readerFontScale = readerFontScale,
             readerTheme = readerTheme,
             antiTamperPinHash = prefs[Keys.ANTI_TAMPER_PIN_HASH].orEmpty(),
+            failedPinAttempts = (prefs[Keys.FAILED_PIN_ATTEMPTS] ?: 0).coerceAtLeast(0),
+            pinLockedUntilMillis = lockedUntilMillis,
             safeApkAllowlistDomains = safeApkAllowlist,
             apkCooldownMinutes = apkCooldownMinutes,
             strictDnsProvider = dnsProvider,
+            dnsVpnAutoStartEnabled = prefs[Keys.DNS_VPN_AUTO_START] ?: false,
+            dnsBlockedLogs = dnsBlockedLogs,
+            apkScanLogs = apkScanLogs,
             blockedThreatCount = prefs[Keys.BLOCKED_COUNT] ?: 0,
             blockedTrackerCount = prefs[Keys.BLOCKED_TRACKER_COUNT] ?: 0
         )
@@ -417,7 +454,18 @@ class BrowserRepository(private val context: Context) {
     }
 
     suspend fun setAntiTamperPinHash(hash: String) {
-        context.sakeAuraPrefs.edit { it[Keys.ANTI_TAMPER_PIN_HASH] = hash }
+        context.sakeAuraPrefs.edit { prefs ->
+            prefs[Keys.ANTI_TAMPER_PIN_HASH] = hash
+            prefs[Keys.FAILED_PIN_ATTEMPTS] = 0
+            prefs[Keys.PIN_LOCKED_UNTIL] = "0"
+        }
+    }
+
+    suspend fun recordPinLockoutState(failedAttempts: Int, lockedUntilMillis: Long) {
+        context.sakeAuraPrefs.edit { prefs ->
+            prefs[Keys.FAILED_PIN_ATTEMPTS] = failedAttempts.coerceAtLeast(0)
+            prefs[Keys.PIN_LOCKED_UNTIL] = lockedUntilMillis.coerceAtLeast(0L).toString()
+        }
     }
 
     suspend fun addSafeApkAllowlistDomain(raw: String): String? {
@@ -445,7 +493,35 @@ class BrowserRepository(private val context: Context) {
     }
 
     suspend fun setStrictDnsProvider(provider: StrictDnsProvider) {
+        DnsBootPrefs.saveProvider(context, provider)
         context.sakeAuraPrefs.edit { it[Keys.STRICT_DNS_PROVIDER] = provider.name }
+    }
+
+    suspend fun setDnsVpnAutoStartEnabled(enabled: Boolean) {
+        DnsBootPrefs.setAutoStart(context, enabled)
+        context.sakeAuraPrefs.edit { it[Keys.DNS_VPN_AUTO_START] = enabled }
+    }
+
+    suspend fun saveDnsBlockedLogs(entries: List<DnsBlockedLogEntry>) {
+        context.sakeAuraPrefs.edit {
+            it[Keys.DNS_BLOCKED_LOGS_JSON] = serializeDnsBlockedLogsJson(entries)
+        }
+    }
+
+    suspend fun clearDnsBlockedLogs() {
+        context.sakeAuraPrefs.edit { it[Keys.DNS_BLOCKED_LOGS_JSON] = "[]" }
+    }
+
+    suspend fun appendApkScanLog(entry: ApkScanLogEntry) {
+        context.sakeAuraPrefs.edit { prefs ->
+            val current = parseApkScanLogsJson(prefs[Keys.APK_SCAN_LOGS_JSON])
+            val updated = (listOf(entry) + current).take(MAX_APK_SCAN_LOGS)
+            prefs[Keys.APK_SCAN_LOGS_JSON] = serializeApkScanLogsJson(updated)
+        }
+    }
+
+    suspend fun clearApkScanLogs() {
+        context.sakeAuraPrefs.edit { it[Keys.APK_SCAN_LOGS_JSON] = "[]" }
     }
 
     suspend fun updateBookmark(id: Long, title: String, url: String) {
@@ -726,6 +802,91 @@ class BrowserRepository(private val context: Context) {
                 .filter { it.key.startsWith(prefix) }
                 .map { it.key.removePrefix(prefix) to it.value }
                 .sortedBy { permissionDisplayLabel(it.first) }
+        }
+
+        const val MAX_APK_SCAN_LOGS = 40
+
+        fun parseDnsBlockedLogsJson(raw: String?): List<DnsBlockedLogEntry> {
+            if (raw.isNullOrBlank()) return emptyList()
+            return runCatching {
+                val arr = JSONArray(raw)
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val domain = obj.optString("domain", "").trim()
+                        if (domain.isNotBlank()) {
+                            add(
+                                DnsBlockedLogEntry(
+                                    domain = domain,
+                                    categoryLabel = obj.optString("category", "Blocked").ifBlank { "Blocked" },
+                                    timestampMillis = obj.optLong("ts", 0L)
+                                )
+                            )
+                        }
+                    }
+                }.sortedByDescending { it.timestampMillis }.take(DnsBlockedLogBuffer.MAX_ENTRIES)
+            }.getOrDefault(emptyList())
+        }
+
+        fun serializeDnsBlockedLogsJson(entries: List<DnsBlockedLogEntry>): String {
+            val arr = JSONArray()
+            entries.take(DnsBlockedLogBuffer.MAX_ENTRIES).forEach { entry ->
+                arr.put(
+                    JSONObject().apply {
+                        put("domain", entry.domain)
+                        put("category", entry.categoryLabel)
+                        put("ts", entry.timestampMillis)
+                    }
+                )
+            }
+            return arr.toString()
+        }
+
+        fun parseApkScanLogsJson(raw: String?): List<ApkScanLogEntry> {
+            if (raw.isNullOrBlank()) return emptyList()
+            return runCatching {
+                val arr = JSONArray(raw)
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val fileName = obj.optString("fileName", "").trim()
+                        if (fileName.isNotBlank()) {
+                            val outcomeName = obj.optString("outcome", ApkScanOutcome.REJECTED_DELETED.name)
+                            val outcome = runCatching { ApkScanOutcome.valueOf(outcomeName) }
+                                .getOrDefault(ApkScanOutcome.REJECTED_DELETED)
+                            add(
+                                ApkScanLogEntry(
+                                    fileName = fileName,
+                                    packageName = obj.optString("packageName", ""),
+                                    appLabel = obj.optString("appLabel", ""),
+                                    outcome = outcome,
+                                    reason = obj.optString("reason", ""),
+                                    sha256Short = obj.optString("sha256Short", ""),
+                                    timestampMillis = obj.optLong("ts", 0L)
+                                )
+                            )
+                        }
+                    }
+                }.sortedByDescending { it.timestampMillis }.take(MAX_APK_SCAN_LOGS)
+            }.getOrDefault(emptyList())
+        }
+
+        fun serializeApkScanLogsJson(entries: List<ApkScanLogEntry>): String {
+            val arr = JSONArray()
+            entries.take(MAX_APK_SCAN_LOGS).forEach { entry ->
+                arr.put(
+                    JSONObject().apply {
+                        put("fileName", entry.fileName)
+                        put("packageName", entry.packageName)
+                        put("appLabel", entry.appLabel)
+                        put("outcome", entry.outcome.name)
+                        put("reason", entry.reason)
+                        put("sha256Short", entry.sha256Short)
+                        put("ts", entry.timestampMillis)
+                    }
+                )
+            }
+            return arr.toString()
         }
     }
 }

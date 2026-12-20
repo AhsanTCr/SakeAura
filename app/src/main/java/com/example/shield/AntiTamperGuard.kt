@@ -46,6 +46,23 @@ object AntiTamperGuard {
         }
     }
 
+    /**
+     * Escalating lockout delay after consecutive wrong PIN attempts:
+     * 1-2: none, 3-4: 30s, 5-6: 2m, 7-8: 10m, 9+: 30m.
+     */
+    fun computePinLockoutDurationMillis(failedAttempts: Int): Long = when {
+        failedAttempts >= 9 -> 30 * 60_000L
+        failedAttempts >= 7 -> 10 * 60_000L
+        failedAttempts >= 5 -> 2 * 60_000L
+        failedAttempts >= 3 -> 30_000L
+        else -> 0L
+    }
+
+    fun remainingPinLockoutMillis(lockedUntilMillis: Long, nowMillis: Long): Long {
+        if (lockedUntilMillis <= 0L) return 0L
+        return (lockedUntilMillis - nowMillis).coerceAtLeast(0L)
+    }
+
     private fun computeHash(salt: ByteArray, pin: String): ByteArray {
         val md = MessageDigest.getInstance("SHA-256")
         md.update(salt)

@@ -45,6 +45,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -67,13 +68,18 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.browser.PendingApkGateState
+import com.example.data.ApkScanLogEntry
+import com.example.data.ApkScanOutcome
 import com.example.data.BrowserPreferences
 import com.example.data.OfflineSiteManager
 import com.example.shield.AntiTamperGuard
 import com.example.shield.DevicePolicyHelper
 import com.example.shield.DeviceProtectionStatus
+import com.example.shield.DnsBlockedLogEntry
 import com.example.shield.StrictDnsProvider
 import kotlinx.coroutines.delay
+import java.text.DateFormat
+import java.util.Date
 
 enum class PinDialogMode {
     SETUP,
@@ -86,24 +92,32 @@ fun DeviceProtectionSettingsCard(
     packageName: String,
     preferences: BrowserPreferences,
     protectionStatus: DeviceProtectionStatus,
+    dnsBlockedLogs: List<DnsBlockedLogEntry>,
     onSetupPin: () -> Unit,
     onChangePin: () -> Unit,
     onRemovePin: () -> Unit,
     onSetCooldownMinutes: (Int) -> Unit,
     onAddSafeApkDomain: (String) -> Unit,
     onRemoveSafeApkDomain: (String) -> Unit,
+    onClearApkScanLogs: () -> Unit,
     onSelectDnsProvider: (StrictDnsProvider) -> Unit,
     onToggleDnsVpn: (enable: Boolean) -> Unit,
+    onToggleDnsAutoStart: (enable: Boolean) -> Unit,
+    onClearDnsBlockedLogs: () -> Unit,
     onApplyStrictPolicies: () -> Unit,
     onActivateDeviceAdmin: () -> Unit,
     onCopyCommand: (String) -> Unit
 ) {
     var safeDomainInput by remember { mutableStateOf("") }
     var showAdbCommands by remember { mutableStateOf(false) }
+    var showApkScanLog by remember { mutableStateOf(false) }
+    var showDnsBlockedLog by remember { mutableStateOf(false) }
     val safeSources = remember(preferences.safeApkAllowlistDomains) {
         preferences.safeApkAllowlistDomains.sorted()
     }
+    val apkLogs = preferences.apkScanLogs
     val cooldownOptions = remember { listOf(0, 1, 5, 15) }
+    val timeFormatter = remember { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT) }
 
     Card(
         shape = RoundedCornerShape(16.dp),
@@ -329,6 +343,61 @@ fun DeviceProtectionSettingsCard(
                         }
                     }
                 }
+
+                // Expandable Safe APK scan history log
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                    onClick = { showApkScanLog = !showApkScanLog },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("toggle_apk_scan_log_button")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Recent APK scans (${apkLogs.size})",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Icon(
+                            imageVector = if (showApkScanLog) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                            contentDescription = if (showApkScanLog) "Collapse APK scan log" else "Expand APK scan log"
+                        )
+                    }
+                }
+
+                AnimatedVisibility(visible = showApkScanLog) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (apkLogs.isEmpty()) {
+                            Text(
+                                text = "No APK scans recorded yet.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
+                            )
+                        } else {
+                            apkLogs.take(20).forEach { entry ->
+                                ApkScanLogRow(entry = entry, timeFormatter = timeFormatter)
+                            }
+                            TextButton(
+                                onClick = onClearApkScanLogs,
+                                modifier = Modifier
+                                    .align(Alignment.End)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("clear_apk_scan_log_button")
+                            ) {
+                                Text("Clear APK log")
+                            }
+                        }
+                    }
+                }
             }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
@@ -431,6 +500,87 @@ fun DeviceProtectionSettingsCard(
                             .testTag("apply_private_dns_policy_button")
                     ) {
                         Text("Lock DNS")
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Auto-start DNS VPN on boot",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = "Restarts DNS shield after reboot when VPN consent is active.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = preferences.dnsVpnAutoStartEnabled,
+                        onCheckedChange = onToggleDnsAutoStart,
+                        modifier = Modifier.testTag("dns_auto_start_switch")
+                    )
+                }
+
+                // Expandable recent blocked DNS domains log
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                    onClick = { showDnsBlockedLog = !showDnsBlockedLog },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("toggle_dns_blocked_log_button")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Recent blocked DNS log (${dnsBlockedLogs.size})",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Icon(
+                            imageVector = if (showDnsBlockedLog) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                            contentDescription = if (showDnsBlockedLog) "Collapse blocked DNS log" else "Expand blocked DNS log"
+                        )
+                    }
+                }
+
+                AnimatedVisibility(visible = showDnsBlockedLog) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (dnsBlockedLogs.isEmpty()) {
+                            Text(
+                                text = "No DNS requests blocked yet.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
+                            )
+                        } else {
+                            dnsBlockedLogs.take(25).forEach { entry ->
+                                DnsBlockedLogRow(entry = entry, timeFormatter = timeFormatter)
+                            }
+                            TextButton(
+                                onClick = onClearDnsBlockedLogs,
+                                modifier = Modifier
+                                    .align(Alignment.End)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("clear_dns_blocked_log_button")
+                            ) {
+                                Text("Clear DNS log")
+                            }
+                        }
                     }
                 }
 
@@ -622,21 +772,162 @@ private fun ProtectionSectionHeader(
 }
 
 @Composable
+private fun ApkScanLogRow(
+    entry: ApkScanLogEntry,
+    timeFormatter: DateFormat
+) {
+    val badgeColor = when (entry.outcome) {
+        ApkScanOutcome.SAFE_PASSED -> MaterialTheme.colorScheme.primaryContainer
+        ApkScanOutcome.RELEASED_INSTALL -> MaterialTheme.colorScheme.secondaryContainer
+        ApkScanOutcome.REJECTED_DELETED -> MaterialTheme.colorScheme.errorContainer
+    }
+    val badgeTextColor = when (entry.outcome) {
+        ApkScanOutcome.SAFE_PASSED -> MaterialTheme.colorScheme.onPrimaryContainer
+        ApkScanOutcome.RELEASED_INSTALL -> MaterialTheme.colorScheme.onSecondaryContainer
+        ApkScanOutcome.REJECTED_DELETED -> MaterialTheme.colorScheme.onErrorContainer
+    }
+    val timeLabel = remember(entry.timestampMillis) {
+        if (entry.timestampMillis > 0L) timeFormatter.format(Date(entry.timestampMillis)) else ""
+    }
+
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = entry.appLabel.ifBlank { entry.fileName },
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Surface(shape = RoundedCornerShape(999.dp), color = badgeColor) {
+                    Text(
+                        text = entry.outcome.displayLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = badgeTextColor,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                    )
+                }
+            }
+            if (entry.packageName.isNotBlank()) {
+                Text(
+                    text = entry.packageName,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            val detail = buildString {
+                if (entry.reason.isNotBlank()) append(entry.reason)
+                if (entry.sha256Short.isNotBlank()) {
+                    if (isNotEmpty()) append(" • ")
+                    append("SHA ")
+                    append(entry.sha256Short.take(8))
+                }
+                if (timeLabel.isNotBlank()) {
+                    if (isNotEmpty()) append(" • ")
+                    append(timeLabel)
+                }
+            }
+            if (detail.isNotBlank()) {
+                Text(
+                    text = detail,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DnsBlockedLogRow(
+    entry: DnsBlockedLogEntry,
+    timeFormatter: DateFormat
+) {
+    val timeLabel = remember(entry.timestampMillis) {
+        if (entry.timestampMillis > 0L) timeFormatter.format(Date(entry.timestampMillis)) else ""
+    }
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = entry.domain,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = if (timeLabel.isNotBlank()) "${entry.categoryLabel} • $timeLabel" else entry.categoryLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@Composable
 fun AntiTamperPinDialog(
     mode: PinDialogMode,
     reasonText: String,
     errorMessage: String?,
+    lockedUntilMillis: Long = 0L,
     onSubmit: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     var pinInput by remember { mutableStateOf("") }
+    var nowMillis by remember(lockedUntilMillis) { mutableLongStateOf(System.currentTimeMillis()) }
+    val remainingLockout = if (mode == PinDialogMode.VERIFY) {
+        AntiTamperGuard.remainingPinLockoutMillis(lockedUntilMillis, nowMillis)
+    } else {
+        0L
+    }
+    val isLockedOut = remainingLockout > 0L
+
+    LaunchedEffect(mode, lockedUntilMillis) {
+        if (mode != PinDialogMode.VERIFY || lockedUntilMillis <= 0L) return@LaunchedEffect
+        while (AntiTamperGuard.remainingPinLockoutMillis(lockedUntilMillis, System.currentTimeMillis()) > 0L) {
+            delay(1000L)
+            nowMillis = System.currentTimeMillis()
+        }
+        nowMillis = System.currentTimeMillis()
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         icon = {
             Icon(
                 imageVector = Icons.Outlined.Lock,
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary
+                tint = if (isLockedOut) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
             )
         },
         title = {
@@ -651,6 +942,22 @@ fun AntiTamperPinDialog(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                if (isLockedOut) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("anti_tamper_lockout_banner")
+                    ) {
+                        Text(
+                            text = "Too many wrong attempts. Try again in ${AntiTamperGuard.formatCooldown(remainingLockout)}.",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
                 OutlinedTextField(
                     value = pinInput,
                     onValueChange = { updated ->
@@ -658,6 +965,7 @@ fun AntiTamperPinDialog(
                             pinInput = updated
                         }
                     },
+                    enabled = !isLockedOut,
                     label = {
                         Text(if (mode == PinDialogMode.SETUP) "New PIN (4–12 digits)" else "PIN")
                     },
@@ -669,11 +977,11 @@ fun AntiTamperPinDialog(
                     ),
                     keyboardActions = KeyboardActions(
                         onDone = {
-                            if (pinInput.length >= 4) onSubmit(pinInput)
+                            if (!isLockedOut && pinInput.length >= 4) onSubmit(pinInput)
                         }
                     ),
-                    isError = !errorMessage.isNullOrBlank(),
-                    supportingText = errorMessage?.let { msg -> { Text(msg) } },
+                    isError = !isLockedOut && !errorMessage.isNullOrBlank(),
+                    supportingText = if (!isLockedOut) errorMessage?.let { msg -> { Text(msg) } } else null,
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("anti_tamper_pin_input")
@@ -683,12 +991,17 @@ fun AntiTamperPinDialog(
         confirmButton = {
             Button(
                 onClick = { onSubmit(pinInput) },
-                enabled = pinInput.length >= 4,
+                enabled = !isLockedOut && pinInput.length >= 4,
                 modifier = Modifier
                     .heightIn(min = 48.dp)
                     .testTag("anti_tamper_pin_confirm_button")
             ) {
-                Text(if (mode == PinDialogMode.SETUP) "Save PIN" else "Unlock")
+                val label = when {
+                    isLockedOut -> "Wait ${AntiTamperGuard.formatCooldown(remainingLockout)}"
+                    mode == PinDialogMode.SETUP -> "Save PIN"
+                    else -> "Unlock"
+                }
+                Text(label)
             }
         },
         dismissButton = {
