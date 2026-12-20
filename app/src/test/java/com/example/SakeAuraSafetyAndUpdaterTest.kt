@@ -1,5 +1,12 @@
 package com.example
 
+import com.example.data.BookmarkEntity
+import com.example.data.BookmarksHtmlCodec
+import com.example.data.BrowserRepository
+import com.example.data.HistoryDateBucket
+import com.example.data.HistoryEntity
+import com.example.data.HistoryGroupingHelper
+import com.example.data.OfflineCrawlerHelpers
 import com.example.shield.BlockCategory
 import com.example.shield.ProxyAndSafetyDetector
 import com.example.shield.SafeSearchEnforcer
@@ -106,5 +113,138 @@ class SakeAuraSafetyAndUpdaterTest {
         assertFalse(ProxyAndSafetyDetector.evaluateUrl("https://www.essex.ac.uk/").isBlocked)
         assertFalse(ProxyAndSafetyDetector.evaluateUrl("https://www.thelaundress.com/").isBlocked)
         assertFalse(ProxyAndSafetyDetector.evaluateUrl("https://www.dressbarn.com/").isBlocked)
+    }
+
+    @Test
+    fun `detects login redirects and short sign-in forms without false-positiving dashboards`() {
+        assertTrue(
+            OfflineCrawlerHelpers.isLikelyLoginPage(
+                requestedUrl = "https://portal.example.com/dashboard",
+                finalUrl = "https://portal.example.com/login?next=%2Fdashboard",
+                html = "<html><title>Portal</title><body><form></form></body></html>"
+            )
+        )
+        assertTrue(
+            OfflineCrawlerHelpers.isLikelyLoginPage(
+                requestedUrl = "https://portal.example.com/app",
+                finalUrl = "https://portal.example.com/app",
+                html = "<html><title>Sign in</title><body><input type=\"password\" name=\"pw\"></body></html>"
+            )
+        )
+        // Normal logged-in dashboard HTML should not be flagged as a login page
+        assertFalse(
+            OfflineCrawlerHelpers.isLikelyLoginPage(
+                requestedUrl = "https://portal.example.com/dashboard",
+                finalUrl = "https://portal.example.com/dashboard",
+                html = "<html><title>My Dashboard</title><body><h1>Welcome back, Alex</h1></body></html>"
+            )
+        )
+    }
+
+    @Test
+    fun `skips logout binary cross-origin and unsafe links during multi-page crawl`() {
+        val origin = "https://docs.example.com"
+        assertFalse(OfflineCrawlerHelpers.isSkipCrawlUrl("https://docs.example.com/guide/intro", origin, emptySet()))
+        assertTrue(OfflineCrawlerHelpers.isSkipCrawlUrl("https://docs.example.com/logout", origin, emptySet()))
+        assertTrue(OfflineCrawlerHelpers.isSkipCrawlUrl("https://docs.example.com/account?action=signout", origin, emptySet()))
+        assertTrue(OfflineCrawlerHelpers.isSkipCrawlUrl("https://docs.example.com/manual.pdf", origin, emptySet()))
+        assertTrue(OfflineCrawlerHelpers.isSkipCrawlUrl("https://other.example.com/page", origin, emptySet()))
+        assertTrue(OfflineCrawlerHelpers.isSkipCrawlUrl("https://fastproxy.win/", origin, emptySet()))
+    }
+
+    @Test
+    fun `rewrites internal links and asset paths accurately across root and subpages`() {
+        val html = """
+            <html><body>
+              <a href="/about/">About</a>
+              <a href="https://docs.example.com/guide#top">Guide</a>
+              <a href="https://external.example.org/out">External</a>
+              <a href="/logout">Logout</a>
+            </body></html>
+        """.trimIndent()
+        val links = OfflineCrawlerHelpers.extractInternalLinks(
+            html = html,
+            pageBaseUrl = "https://docs.example.com/",
+            rootOrigin = "https://docs.example.com",
+            extraBlockedDomains = emptySet()
+        )
+        assertEquals(listOf("https://docs.example.com/about", "https://docs.example.com/guide"), links)
+
+        val map = mapOf(
+            "https://docs.example.com/" to "index.html",
+            "https://docs.example.com/about" to "pages/p_2.html",
+            "https://docs.example.com/guide" to "pages/p_3.html"
+        )
+        val fromRoot = OfflineCrawlerHelpers.rewriteInternalLinksToLocal(html, "https://docs.example.com/", "index.html", map)
+        assertTrue(fromRoot.contains("href=\"pages/p_2.html\""))
+        assertTrue(fromRoot.contains("href=\"pages/p_3.html#top\""))
+        assertTrue(fromRoot.contains("href=\"https://external.example.org/out\""))
+
+        assertEquals("../assets/s_1.css", OfflineCrawlerHelpers.relativePathBetween("pages/p_2.html", "assets/s_1.css"))
+        assertEquals("assets/s_1.css", OfflineCrawlerHelpers.relativePathBetween("index.html", "assets/s_1.css"))
+        assertEquals("../index.html", OfflineCrawlerHelpers.relativePathBetween("pages/p_2.html", "index.html"))
+        assertEquals("p_3.html", OfflineCrawlerHelpers.relativePathBetween("pages/p_2.html", "pages/p_3.html"))
+    }
+
+    @Test
+    fun `formats saved offline page labels and detects clipboard urls cleanly`() {
+        assertEquals("Start page", OfflineCrawlerHelpers.formatPageLabel("https://docs.example.com/", "index.html"))
+        assertEquals("/guide/intro", OfflineCrawlerHelpers.formatPageLabel("https://docs.example.com/guide/intro", "pages/p_2.html"))
+        assertEquals("/docs?page=2", OfflineCrawlerHelpers.formatPageLabel("https://docs.example.com/docs?page=2", "pages/p_3.html"))
+
+        assertTrue(OfflineCrawlerHelpers.isLikelyUrlText("https://github.com/Ahsantcr/sakeAura"))
+        assertTrue(OfflineCrawlerHelpers.isLikelyUrlText("developer.android.com/compose"))
+        assertFalse(OfflineCrawlerHelpers.isLikelyUrlText("how to cook pasta"))
+        assertFalse(OfflineCrawlerHelpers.isLikelyUrlText("   "))
+    }
+
+    @Test
+    fun `groups history items into Today Yesterday and Older buckets`() {
+        val now = 1766188800000L // fixed mid-day reference point in UTC-like range
+        val dayMs = 86_400_000L
+        val items = listOf(
+            HistoryEntity(id = 1, title = "Now", url = "https://a.example", visitedAt = now),
+            HistoryEntity(id = 2, title = "Yest", url = "https://b.example", visitedAt = now - dayMs),
+            HistoryEntity(id = 3, title = "Old", url = "https://c.example", visitedAt = now - (5 * dayMs))
+        )
+        val grouped = HistoryGroupingHelper.groupHistoryByDate(items, nowMillis = now)
+        assertEquals(3, grouped.size)
+        assertEquals(HistoryDateBucket.TODAY, grouped[0].first)
+        assertEquals(HistoryDateBucket.YESTERDAY, grouped[1].first)
+        assertEquals(HistoryDateBucket.OLDER, grouped[2].first)
+    }
+
+    @Test
+    fun `exports and parses netscape bookmarks html with escaping and deduplication`() {
+        val list = listOf(
+            BookmarkEntity(id = 1, title = "Docs & Guides <v2>", url = "https://example.com/docs?a=1&b=2", createdAt = 1_700_000_000_000L),
+            BookmarkEntity(id = 2, title = "SakeAura", url = "https://github.com/Ahsantcr/sakeAura", createdAt = 1_700_000_100_000L)
+        )
+        val html = BookmarksHtmlCodec.exportToNetscapeHtml(list)
+        assertTrue(html.contains("NETSCAPE-Bookmark-file-1"))
+        assertTrue(html.contains("Docs &amp; Guides &lt;v2&gt;"))
+
+        val withExtras = html + """
+            <DT><A HREF="javascript:alert(1)">Bad JS</A>
+            <DT><A HREF="https://github.com/Ahsantcr/sakeAura">Duplicate</A>
+        """.trimIndent()
+        val parsed = BookmarksHtmlCodec.parseNetscapeHtml(withExtras)
+        assertEquals(2, parsed.size)
+        assertEquals("Docs & Guides <v2>", parsed[0].title)
+        assertEquals("https://example.com/docs?a=1&b=2", parsed[0].url)
+        assertEquals("https://github.com/Ahsantcr/sakeAura", parsed[1].url)
+    }
+
+    @Test
+    fun `normalizes clamps and removes default entries in per-site text zoom map`() {
+        var map = emptyMap<String, Int>()
+        map = BrowserRepository.updateSiteZoomEntry(map, "www.Example.com", 190)
+        map = BrowserRepository.updateSiteZoomEntry(map, "docs.kotlinlang.org", 50)
+        assertEquals(mapOf("example.com" to 150, "docs.kotlinlang.org" to 80), map)
+
+        // Resetting back to 100% removes the host override
+        map = BrowserRepository.updateSiteZoomEntry(map, "example.com", 100)
+        val roundTrip = BrowserRepository.parseSiteZoomMap(BrowserRepository.serializeSiteZoomMap(map))
+        assertEquals(mapOf("docs.kotlinlang.org" to 80), roundTrip)
     }
 }

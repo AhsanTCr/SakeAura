@@ -11,6 +11,9 @@ import android.os.ParcelFileDescriptor
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,6 +24,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -29,12 +33,15 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.PictureAsPdf
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.ZoomIn
 import androidx.compose.material.icons.outlined.ZoomOut
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -42,8 +49,10 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -53,18 +62,26 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -111,10 +128,29 @@ fun PdfViewerScreen(
     var session by remember(pdfDoc.uri) { mutableStateOf<PdfSessionHolder?>(null) }
     var loadError by remember(pdfDoc.uri) { mutableStateOf<String?>(null) }
     var zoomScale by remember { mutableFloatStateOf(1f) }
+    var panX by remember { mutableFloatStateOf(0f) }
+    var panY by remember { mutableFloatStateOf(0f) }
+    var containerSize by remember { mutableStateOf(IntSize.Zero) }
+    var showJumpDialog by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
 
     val currentPageIndex by remember {
         derivedStateOf { listState.firstVisibleItemIndex }
+    }
+
+    fun applyZoom(targetScale: Float) {
+        val clamped = targetScale.coerceIn(1f, 3f)
+        zoomScale = clamped
+        if (clamped <= 1.02f) {
+            panX = 0f
+            panY = 0f
+        } else {
+            val maxPanX = containerSize.width * (clamped - 1f) / 2f
+            val maxPanY = containerSize.height * (clamped - 1f) / 2f
+            panX = panX.coerceIn(-maxPanX, maxPanX)
+            panY = panY.coerceIn(-maxPanY, maxPanY)
+        }
     }
 
     BackHandler(onBack = onClose)
@@ -160,7 +196,14 @@ fun PdfViewerScreen(
                         modifier = Modifier.size(20.dp)
                     )
                     Spacer(Modifier.width(8.dp))
-                    Column(modifier = Modifier.weight(1f)) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable(enabled = (session?.pageCount ?: 0) > 1) { showJumpDialog = true }
+                            .heightIn(min = 48.dp)
+                            .testTag("pdf_jump_page_trigger"),
+                        verticalArrangement = Arrangement.Center
+                    ) {
                         Text(
                             text = pdfDoc.title,
                             style = MaterialTheme.typography.titleMedium,
@@ -168,23 +211,26 @@ fun PdfViewerScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                         session?.let { holder ->
+                            val jumpHint = if (holder.pageCount > 1) " • Tap to jump" else ""
                             Text(
-                                text = "Page ${(currentPageIndex + 1).coerceAtMost(holder.pageCount)} of ${holder.pageCount} • ${(zoomScale * 100).toInt()}%",
+                                text = "Page ${(currentPageIndex + 1).coerceAtMost(holder.pageCount)} of ${holder.pageCount} • ${(zoomScale * 100).toInt()}%$jumpHint",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
                     IconButton(
-                        onClick = { zoomScale = (zoomScale - 0.25f).coerceAtLeast(1f) },
-                        enabled = zoomScale > 1f,
+                        onClick = { applyZoom(zoomScale - 0.5f) },
+                        enabled = zoomScale > 1.02f,
                         modifier = Modifier.testTag("pdf_zoom_out_button")
                     ) {
                         Icon(Icons.Outlined.ZoomOut, contentDescription = "Zoom out")
                     }
                     IconButton(
-                        onClick = { zoomScale = (zoomScale + 0.25f).coerceAtMost(2.5f) },
-                        enabled = zoomScale < 2.5f,
+                        onClick = { applyZoom(zoomScale + 0.5f) },
+                        enabled = zoomScale < 2.98f,
                         modifier = Modifier.testTag("pdf_zoom_in_button")
                     ) {
                         Icon(Icons.Outlined.ZoomIn, contentDescription = "Zoom in")
@@ -253,45 +299,133 @@ fun PdfViewerScreen(
                 }
                 else -> {
                     val activeHolder = session!!
-                    LazyColumn(
-                        state = listState,
-                        contentPadding = PaddingValues(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier.fillMaxSize()
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clipToBounds()
+                            .onSizeChanged { containerSize = it }
+                            .pointerInput(activeHolder) {
+                                detectTapGestures(
+                                    onDoubleTap = {
+                                        if (zoomScale > 1.15f) applyZoom(1f) else applyZoom(2f)
+                                    }
+                                )
+                            }
+                            .pointerInput(activeHolder) {
+                                detectTransformGestures { _, pan, zoom, _ ->
+                                    val nextScale = (zoomScale * zoom).coerceIn(1f, 3f)
+                                    val scaleChanged = kotlin.math.abs(zoom - 1f) > 0.005f
+                                    if (scaleChanged || nextScale > 1.02f) {
+                                        zoomScale = nextScale
+                                        if (nextScale <= 1.02f) {
+                                            panX = 0f
+                                            panY = 0f
+                                        } else {
+                                            val maxPanX = containerSize.width * (nextScale - 1f) / 2f
+                                            val maxPanY = containerSize.height * (nextScale - 1f) / 2f
+                                            panX = (panX + pan.x).coerceIn(-maxPanX, maxPanX)
+                                            panY = (panY + pan.y).coerceIn(-maxPanY, maxPanY)
+                                        }
+                                    }
+                                }
+                            }
                     ) {
-                        items(count = activeHolder.pageCount, key = { it }) { pageIdx ->
-                            PdfPageItem(
-                                holder = activeHolder,
-                                pageIndex = pageIdx,
-                                zoomScale = zoomScale
-                            )
+                        LazyColumn(
+                            state = listState,
+                            userScrollEnabled = zoomScale <= 1.05f,
+                            contentPadding = PaddingValues(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    scaleX = zoomScale
+                                    scaleY = zoomScale
+                                    translationX = panX
+                                    translationY = panY
+                                }
+                        ) {
+                            items(count = activeHolder.pageCount, key = { it }) { pageIdx ->
+                                PdfPageItem(
+                                    holder = activeHolder,
+                                    pageIndex = pageIdx
+                                )
+                            }
                         }
                     }
                 }
             }
         }
     }
+
+    val activeHolder = session
+    if (showJumpDialog && activeHolder != null && activeHolder.pageCount > 1) {
+        var pageInput by remember { mutableStateOf((currentPageIndex + 1).coerceAtMost(activeHolder.pageCount).toString()) }
+        val parsedPage = pageInput.toIntOrNull()
+        val isValid = parsedPage != null && parsedPage in 1..activeHolder.pageCount
+
+        AlertDialog(
+            onDismissRequest = { showJumpDialog = false },
+            title = { Text("Jump to page") },
+            text = {
+                OutlinedTextField(
+                    value = pageInput,
+                    onValueChange = { raw -> pageInput = raw.filter { it.isDigit() }.take(5) },
+                    label = { Text("Page (1–${activeHolder.pageCount})") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("pdf_jump_page_input")
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val target = (parsedPage ?: 1) - 1
+                        showJumpDialog = false
+                        applyZoom(1f)
+                        coroutineScope.launch {
+                            listState.animateScrollToItem(target.coerceIn(0, activeHolder.pageCount - 1))
+                        }
+                    },
+                    enabled = isValid,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("pdf_jump_page_go")
+                ) {
+                    Text("Go")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showJumpDialog = false },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
 }
 
 @Composable
 private fun PdfPageItem(
     holder: PdfSessionHolder,
-    pageIndex: Int,
-    zoomScale: Float
+    pageIndex: Int
 ) {
-    var bitmap by remember(holder, pageIndex, zoomScale) { mutableStateOf<Bitmap?>(null) }
+    var bitmap by remember(holder, pageIndex) { mutableStateOf<Bitmap?>(null) }
     var aspect by remember(holder, pageIndex) { mutableFloatStateOf(0.77f) }
-    var pageNumber by remember(pageIndex) { mutableIntStateOf(pageIndex + 1) }
+    val pageNumber = remember(pageIndex) { pageIndex + 1 }
 
-    LaunchedEffect(holder, pageIndex, zoomScale) {
+    LaunchedEffect(holder, pageIndex) {
         val rendered = withContext(Dispatchers.IO) {
             holder.mutex.withLock {
                 runCatching {
                     holder.renderer.openPage(pageIndex).use { page ->
-                        // Keep bitmaps crisp yet Android 7 RAM-safe
-                        val maxWidth = (1080f * zoomScale).toInt().coerceIn(720, 2200)
+                        // Render once at crisp, Android 7.1 RAM-safe resolution; GPU handles pinch zoom smoothly.
+                        val maxWidth = 1200
                         val ratio = page.height.toFloat() / page.width.toFloat().coerceAtLeast(1f)
-                        val targetH = (maxWidth * ratio).toInt().coerceIn(400, 3200)
+                        val targetH = (maxWidth * ratio).toInt().coerceIn(400, 2200)
                         val bmp = Bitmap.createBitmap(maxWidth, targetH, Bitmap.Config.ARGB_8888)
                         Canvas(bmp).drawColor(AndroidColor.WHITE)
                         page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)

@@ -52,7 +52,9 @@ data class OfflineSiteEntity(
     val isPinnedOffline: Boolean = false,
     val lastSyncedAt: Long = System.currentTimeMillis(),
     val sizeBytes: Long = 0L,
-    val contentHash: String = ""
+    val contentHash: String = "",
+    val pageCount: Int = 1,
+    val isAuthenticatedSnapshot: Boolean = false
 )
 
 @Dao
@@ -71,6 +73,9 @@ interface BrowserDao {
 
     @Query("DELETE FROM bookmarks WHERE id = :id")
     suspend fun deleteBookmarkById(id: Long)
+
+    @Query("UPDATE bookmarks SET title = :title, url = :url WHERE id = :id")
+    suspend fun updateBookmark(id: Long, title: String, url: String)
 
     @Query("SELECT * FROM bookmarks WHERE url = :url LIMIT 1")
     suspend fun getBookmarkByUrl(url: String): BookmarkEntity?
@@ -149,9 +154,16 @@ val MIGRATION_1_2 = object : Migration(1, 2) {
     }
 }
 
+val MIGRATION_2_3 = object : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE offline_sites ADD COLUMN pageCount INTEGER NOT NULL DEFAULT 1")
+        db.execSQL("ALTER TABLE offline_sites ADD COLUMN isAuthenticatedSnapshot INTEGER NOT NULL DEFAULT 0")
+    }
+}
+
 @Database(
     entities = [BookmarkEntity::class, HistoryEntity::class, DownloadEntity::class, OfflineSiteEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class SakeAuraDatabase : RoomDatabase() {

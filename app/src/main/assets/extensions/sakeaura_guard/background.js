@@ -154,6 +154,238 @@ function isBlockedRequest(rawUrl) {
   return { blocked: false, reason: null, category: null };
 }
 
+let trackerBlockingEnabled = true;
+let darkWebPagesEnabled = false;
+let siteZooms = {};
+
+const TRACKER_HOST_SUFFIXES = [
+  "doubleclick.net",
+  "googlesyndication.com",
+  "googleadservices.com",
+  "google-analytics.com",
+  "googletagmanager.com",
+  "googletagservices.com",
+  "scorecardresearch.com",
+  "quantserve.com",
+  "taboola.com",
+  "outbrain.com",
+  "criteo.com",
+  "criteo.net",
+  "pubmatic.com",
+  "rubiconproject.com",
+  "adnxs.com",
+  "moatads.com",
+  "amazon-adsystem.com",
+  "hotjar.com",
+  "clarity.ms",
+  "mixpanel.com",
+  "segment.io",
+  "fullstory.com",
+  "adsrvr.org",
+  "casalemedia.com",
+  "openx.net",
+  "popads.net",
+  "popcash.net",
+  "propellerads.com"
+];
+
+function isLightweightTracker(rawUrl, resourceType) {
+  if (!trackerBlockingEnabled || resourceType === "main_frame") return false;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    return TRACKER_HOST_SUFFIXES.some((suffix) => host === suffix || host.endsWith("." + suffix));
+  } catch (e) {
+    return false;
+  }
+}
+
+const contentPorts = [];
+
+function normalizeCaptureKey(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    return (parsed.origin + (parsed.pathname || "/")).toLowerCase().replace(/\/$/, "");
+  } catch (e) {
+    return (rawUrl || "").toLowerCase().split("#")[0].replace(/\/$/, "");
+  }
+}
+
+function originOf(rawUrl) {
+  try {
+    return new URL(rawUrl).origin.toLowerCase();
+  } catch (e) {
+    return "";
+  }
+}
+
+function normalizeZoomHost(rawUrl) {
+  try {
+    return new URL(rawUrl).hostname.toLowerCase().replace(/^www\./, "");
+  } catch (e) {
+    return "";
+  }
+}
+
+function zoomForUrl(rawUrl) {
+  const host = normalizeZoomHost(rawUrl);
+  if (!host) return 100;
+  const val = siteZooms[host];
+  return typeof val === "number" ? val : 100;
+}
+
+function findBestContentPort(targetUrl, matchOriginOnly) {
+  const exactKey = normalizeCaptureKey(targetUrl);
+  const targetOrigin = originOf(targetUrl);
+  for (let i = contentPorts.length - 1; i >= 0; i--) {
+    const entry = contentPorts[i];
+    if (normalizeCaptureKey(entry.url) === exactKey) {
+      return entry.port;
+    }
+  }
+  if (matchOriginOnly && targetOrigin) {
+    for (let i = contentPorts.length - 1; i >= 0; i--) {
+      const entry = contentPorts[i];
+      if (entry.origin === targetOrigin) {
+        return entry.port;
+      }
+    }
+  }
+  return null;
+}
+
+try {
+  browser.runtime.onConnect.addListener((port) => {
+    if (!port || port.name !== "sakeaura_page_capture") return;
+    const senderUrl = (port.sender && port.sender.url) || "";
+    const entry = { port: port, url: senderUrl, origin: originOf(senderUrl) };
+    contentPorts.push(entry);
+    if (contentPorts.length > 12) contentPorts.shift();
+    if (darkWebPagesEnabled) {
+      try {
+        port.postMessage({ type: "SET_DARK_WEB_MODE", enabled: true });
+      } catch (e) {}
+    }
+    const zoomPct = zoomForUrl(senderUrl);
+    if (zoomPct !== 100) {
+      try {
+        port.postMessage({ type: "SET_TEXT_ZOOM", zoomPercent: zoomPct });
+      } catch (e) {}
+    }
+    port.onMessage.addListener((msg) => {
+      if (!msg || !msg.type) return;
+      if (msg.type === "CAPTURE_DOM_RESULT" || msg.type === "FETCH_HTML_RESULT") {
+        notifyNative(msg);
+      }
+    });
+    port.onDisconnect.addListener(() => {
+      const idx = contentPorts.indexOf(entry);
+      if (idx >= 0) contentPorts.splice(idx, 1);
+    });
+  });
+} catch (e) {
+  // Safe fallback on older runtimes
+}
+
+function broadcastDarkWebMode() {
+  for (let i = 0; i < contentPorts.length; i++) {
+    try {
+      contentPorts[i].port.postMessage({ type: "SET_DARK_WEB_MODE", enabled: darkWebPagesEnabled });
+    } catch (e) {}
+  }
+}
+
+function broadcastSiteZooms() {
+  for (let i = 0; i < contentPorts.length; i++) {
+    try {
+      const entry = contentPorts[i];
+      if (entry.url && entry.url.startsWith("file://")) continue;
+      entry.port.postMessage({ type: "SET_TEXT_ZOOM", zoomPercent: zoomForUrl(entry.url) });
+    } catch (e) {}
+  }
+}
+
+try {
+  const perfPort = browser.runtime.connectNative("sakeaura_guard");
+  perfPort.onMessage.addListener((msg) => {
+    if (!msg || !msg.type) return;
+    if (msg.type === "PERF_CONFIG") {
+      if (typeof msg.trackerBlocking === "boolean") {
+        trackerBlockingEnabled = msg.trackerBlocking;
+      }
+      if (typeof msg.darkWebPages === "boolean") {
+        darkWebPagesEnabled = msg.darkWebPages;
+        broadcastDarkWebMode();
+      }
+      if (msg.siteZooms && typeof msg.siteZooms === "object") {
+        siteZooms = msg.siteZooms;
+        broadcastSiteZooms();
+      }
+    } else if (msg.type === "APPLY_ACTIVE_ZOOM" && typeof msg.zoomPercent === "number") {
+      if (contentPorts.length > 0) {
+        try {
+          contentPorts[contentPorts.length - 1].port.postMessage({
+            type: "SET_TEXT_ZOOM",
+            zoomPercent: msg.zoomPercent
+          });
+        } catch (e) {}
+      }
+    } else if (msg.type === "CAPTURE_PAGE_DOM" && msg.requestId && msg.url) {
+      const port = findBestContentPort(msg.url, false);
+      if (!port) {
+        notifyNative({ type: "CAPTURE_DOM_RESULT", requestId: msg.requestId, ok: false, url: msg.url, title: "", html: "" });
+        return;
+      }
+      try {
+        port.postMessage({ type: "CAPTURE_DOM", requestId: msg.requestId });
+      } catch (e) {
+        notifyNative({ type: "CAPTURE_DOM_RESULT", requestId: msg.requestId, ok: false, url: msg.url, title: "", html: "" });
+      }
+    } else if (msg.type === "FETCH_SAME_ORIGIN_HTML" && msg.requestId && msg.url) {
+      const port = findBestContentPort(msg.url, true);
+      if (!port) {
+        notifyNative({ type: "FETCH_HTML_RESULT", requestId: msg.requestId, ok: false, status: 0, finalUrl: msg.url, contentType: "", html: "" });
+        return;
+      }
+      try {
+        port.postMessage({ type: "FETCH_HTML", requestId: msg.requestId, url: msg.url });
+      } catch (e) {
+        notifyNative({ type: "FETCH_HTML_RESULT", requestId: msg.requestId, ok: false, status: 0, finalUrl: msg.url, contentType: "", html: "" });
+      }
+    }
+  });
+} catch (e) {
+  // Safe fallback when native port is unavailable on older runtimes
+}
+
+let pendingTrackerCount = 0;
+let trackerFlushTimer = null;
+
+function flushTrackerCount() {
+  if (pendingTrackerCount <= 0) return;
+  const countToSend = pendingTrackerCount;
+  pendingTrackerCount = 0;
+  trackerFlushTimer = null;
+  notifyNative({
+    type: "TRACKERS_BLOCKED_BATCH",
+    count: countToSend
+  });
+}
+
+function recordTrackerBlocked() {
+  pendingTrackerCount += 1;
+  if (pendingTrackerCount >= 10) {
+    if (trackerFlushTimer !== null) {
+      clearTimeout(trackerFlushTimer);
+      trackerFlushTimer = null;
+    }
+    flushTrackerCount();
+  } else if (trackerFlushTimer === null) {
+    trackerFlushTimer = setTimeout(flushTrackerCount, 4000);
+  }
+}
+
 function notifyNative(payload) {
   try {
     browser.runtime.sendNativeMessage("sakeaura_guard", payload).catch(() => {});
@@ -174,11 +406,15 @@ browser.webRequest.onBeforeRequest.addListener(
       });
       return { cancel: true };
     }
+    if (isLightweightTracker(details.url, details.type)) {
+      recordTrackerBlocked();
+      return { cancel: true };
+    }
     return {};
   },
   {
     urls: ["<all_urls>"],
-    types: ["main_frame", "sub_frame", "xmlhttprequest", "script", "websocket", "other"]
+    types: ["main_frame", "sub_frame", "xmlhttprequest", "script", "websocket", "ping", "other"]
   },
   ["blocking"]
 );

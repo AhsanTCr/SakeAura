@@ -2,6 +2,8 @@ package com.example.ui
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.PackageManager
@@ -15,6 +17,9 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -49,16 +54,20 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.filled.OfflinePin
 import androidx.compose.material.icons.outlined.AccountCircle
+import androidx.compose.material.icons.outlined.AddToHomeScreen
 import androidx.compose.material.icons.outlined.Bookmark
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.DownloadForOffline
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.FullscreenExit
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.OpenInFull
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Shield
@@ -70,6 +79,9 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -78,8 +90,10 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -87,8 +101,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -96,7 +112,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -115,12 +135,20 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.auth.AccountAuthUiState
+import com.example.auth.DeviceAuthHelper
 import com.example.browser.BrowserTab
 import com.example.browser.BrowserViewModel
+import com.example.browser.ReaderModeState
+import com.example.data.AppThemeMode
 import com.example.data.BookmarkEntity
 import com.example.data.HistoryEntity
+import com.example.data.OfflineCrawlerHelpers
 import com.example.data.OfflineSiteEntity
+import com.example.data.readBootBottomAddressBar
+import com.example.data.readBootLockIncognito
+import com.example.data.readBootThemeMode
 import com.example.updater.UpdateState
+import kotlinx.coroutines.launch
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoView
 
@@ -135,15 +163,85 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val accountState by viewModel.accountState.collectAsStateWithLifecycle()
     val offlineBundleProgress by viewModel.offlineBundleProgress.collectAsStateWithLifecycle()
+    val readerModeState by viewModel.readerModeState.collectAsStateWithLifecycle()
+    val offlinePagesSheetState by viewModel.offlinePagesSheetState.collectAsStateWithLifecycle()
+    val recentlyClosedTabs by viewModel.recentlyClosedTabs.collectAsStateWithLifecycle()
+    val isIncognitoUnlocked by viewModel.isIncognitoUnlocked.collectAsStateWithLifecycle()
     val androidPermRequest by viewModel.androidPermissionRequest.collectAsStateWithLifecycle()
     val contentPermRequest by viewModel.contentPermissionRequest.collectAsStateWithLifecycle()
 
     var activeSheet by remember { mutableStateOf(ActiveSheet.NONE) }
     var showAddShortcutDialog by remember { mutableStateOf(false) }
+    var editingShortcut by remember { mutableStateOf<BookmarkEntity?>(null) }
+    var pendingAuthPurpose by remember { mutableStateOf<String?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
+    val uiScope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
     val context = LocalContext.current
     val view = LocalView.current
+    val systemDark = isSystemInDarkTheme()
+    val bootTheme = remember { readBootThemeMode(context.applicationContext) }
+    val bootBottomBar = remember { readBootBottomAddressBar(context.applicationContext) }
+    val bootLockIncognito = remember { readBootLockIncognito(context.applicationContext) }
+    val resolvedTheme = if (viewModel.hasLoadedPreferences) preferences.themeMode else bootTheme
+    val useBottomAddressBar = if (viewModel.hasLoadedPreferences) preferences.bottomAddressBar else bootBottomBar
+    val useLockIncognito = if (viewModel.hasLoadedPreferences) preferences.lockIncognitoTabs else bootLockIncognito
+    val isDarkTheme = when (resolvedTheme) {
+        AppThemeMode.SYSTEM -> systemDark
+        AppThemeMode.LIGHT -> false
+        AppThemeMode.DARK -> true
+    }
+
+    LaunchedEffect(isDarkTheme, preferences.darkWebPages) {
+        viewModel.syncDarkWebMode(isDarkTheme)
+    }
+
+    LaunchedEffect(preferences.siteTextZoomMap) {
+        viewModel.syncSiteTextZooms(preferences.siteTextZoomMap)
+    }
+
+    val confirmDeviceCredentialLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        val purpose = pendingAuthPurpose
+        pendingAuthPurpose = null
+        if (res.resultCode == Activity.RESULT_OK) {
+            if (purpose == "disable_incognito_lock") {
+                viewModel.setLockIncognitoTabs(false)
+            } else {
+                viewModel.unlockIncognitoSession()
+            }
+        }
+    }
+
+    val requestDeviceAuth: (String) -> Unit = { purpose ->
+        val activityContext = context.findActivity() ?: context
+        if (!DeviceAuthHelper.isDeviceSecure(activityContext)) {
+            uiScope.launch {
+                snackbarHostState.showSnackbar("Set a device PIN, pattern, or fingerprint in Android Settings first")
+            }
+        } else {
+            pendingAuthPurpose = purpose
+            DeviceAuthHelper.promptUnlockIncognito(
+                context = activityContext,
+                onSuccess = {
+                    pendingAuthPurpose = null
+                    if (purpose == "disable_incognito_lock") {
+                        viewModel.setLockIncognitoTabs(false)
+                    } else {
+                        viewModel.unlockIncognitoSession()
+                    }
+                },
+                onError = { msg ->
+                    pendingAuthPurpose = null
+                    uiScope.launch { snackbarHostState.showSnackbar(msg) }
+                },
+                onLaunchConfirmCredentialIntent = { intent ->
+                    confirmDeviceCredentialLauncher.launch(intent)
+                }
+            )
+        }
+    }
 
     val pdfPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -160,12 +258,31 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
         }
     }
 
-    val isFullScreenActive = uiState.isFullScreen || uiState.isImmersiveMode
-    val hideSystemBars = isFullScreenActive && uiState.activePdf == null
+    val exportBookmarksLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/html")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.exportBookmarksToUri(uri)
+        }
+    }
 
-    LaunchedEffect(hideSystemBars) {
+    val importBookmarksLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importBookmarksFromUri(uri)
+        }
+    }
+
+    val isAppModeActive = uiState.activeTab?.isAppMode == true
+    val isFullScreenActive = uiState.isFullScreen || uiState.isImmersiveMode || isAppModeActive
+    val hideSystemBars = isFullScreenActive && uiState.activePdf == null && readerModeState is ReaderModeState.Idle
+
+    LaunchedEffect(hideSystemBars, isDarkTheme) {
         val window = context.findActivity()?.window ?: return@LaunchedEffect
         val controller = WindowCompat.getInsetsController(window, view)
+        controller.isAppearanceLightStatusBars = !isDarkTheme
+        controller.isAppearanceLightNavigationBars = !isDarkTheme
         if (hideSystemBars) {
             controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             controller.hide(WindowInsetsCompat.Type.systemBars())
@@ -210,6 +327,20 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
         }
     }
 
+    LaunchedEffect(Unit) {
+        viewModel.undoCloseEvents.collect { title ->
+            val shortTitle = if (title.length > 26) title.take(25) + "…" else title
+            val res = snackbarHostState.showSnackbar(
+                message = "Closed $shortTitle",
+                actionLabel = "Undo",
+                duration = SnackbarDuration.Short
+            )
+            if (res == SnackbarResult.ActionPerformed) {
+                viewModel.reopenLastClosedTab()
+            }
+        }
+    }
+
     val activeTab = uiState.activeTab
     val activePdf = uiState.activePdf
 
@@ -221,11 +352,26 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
         return
     }
 
+    if (readerModeState !is ReaderModeState.Idle) {
+        ReaderModeScreen(
+            state = readerModeState,
+            appThemeMode = resolvedTheme,
+            fontScale = preferences.readerFontScale,
+            readerTheme = preferences.readerTheme,
+            onChangeFontScale = viewModel::setReaderFontScale,
+            onSelectReaderTheme = viewModel::setReaderTheme,
+            onRetry = viewModel::openReaderMode,
+            onClose = viewModel::closeReaderMode
+        )
+        return
+    }
+
     BackHandler(
         enabled = activeSheet != ActiveSheet.NONE ||
             uiState.contextElement != null ||
             uiState.isOmniboxFocused ||
             uiState.isImmersiveMode ||
+            isAppModeActive ||
             (activeTab != null && !activeTab.isSpeedDial)
     ) {
         when {
@@ -235,9 +381,52 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
                 focusManager.clearFocus()
                 viewModel.setOmniboxFocused(false)
             }
+            activeTab != null && activeTab.canGoBack -> viewModel.goBack()
+            isAppModeActive -> viewModel.exitAppMode()
             uiState.isImmersiveMode -> viewModel.setImmersiveMode(false)
             else -> viewModel.goBack()
         }
+    }
+
+    val isIncognitoLockedOverlay = activeTab?.isIncognito == true && useLockIncognito && !isIncognitoUnlocked
+
+    val omniboxContent: @Composable () -> Unit = {
+        OmniboxTopBar(
+            activeTab = activeTab,
+            tabCount = uiState.tabs.size,
+            accountState = accountState,
+            omniboxInput = if (isIncognitoLockedOverlay) "Incognito Locked" else uiState.omniboxInput,
+            isFocused = uiState.isOmniboxFocused && !isIncognitoLockedOverlay,
+            isFindVisible = uiState.isFindBarVisible && !isIncognitoLockedOverlay,
+            findQuery = uiState.findInPageQuery,
+            applyStatusBarsPadding = !useBottomAddressBar,
+            onSwitchTabByOffset = viewModel::switchToAdjacentTab,
+            onInputChange = { next -> if (!isIncognitoLockedOverlay) viewModel.updateOmniboxInput(next) },
+            onFocusChange = { focused -> if (!isIncognitoLockedOverlay) viewModel.setOmniboxFocused(focused) },
+            onSubmit = {
+                focusManager.clearFocus()
+                viewModel.submitOmnibox(uiState.omniboxInput)
+            },
+            onPreDownloadAndOpen = {
+                focusManager.clearFocus()
+                viewModel.preDownloadAndOpen(uiState.omniboxInput)
+            },
+            onSaveActiveSiteOffline = viewModel::downloadOrSyncActiveSite,
+            onClear = { viewModel.updateOmniboxInput("") },
+            onReloadOrStop = viewModel::reloadOrStop,
+            onShieldClick = {
+                activeSheet = if (!isIncognitoLockedOverlay && activeTab != null && !activeTab.isSpeedDial) {
+                    ActiveSheet.SITE_INFO
+                } else {
+                    ActiveSheet.SETTINGS
+                }
+            },
+            onAccountClick = { activeSheet = ActiveSheet.SETTINGS },
+            onFindQueryChange = { q -> viewModel.updateFindQuery(q, findNext = true) },
+            onFindPrev = { viewModel.updateFindQuery(uiState.findInPageQuery, findNext = false) },
+            onFindNext = { viewModel.updateFindQuery(uiState.findInPageQuery, findNext = true) },
+            onCloseFind = viewModel::toggleFindBar
+        )
     }
 
     Scaffold(
@@ -247,47 +436,26 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
-            if (!isFullScreenActive) {
-                OmniboxTopBar(
-                    activeTab = activeTab,
-                    accountState = accountState,
-                    omniboxInput = uiState.omniboxInput,
-                    isFocused = uiState.isOmniboxFocused,
-                    isFindVisible = uiState.isFindBarVisible,
-                    findQuery = uiState.findInPageQuery,
-                    onInputChange = viewModel::updateOmniboxInput,
-                    onFocusChange = viewModel::setOmniboxFocused,
-                    onSubmit = {
-                        focusManager.clearFocus()
-                        viewModel.submitOmnibox(uiState.omniboxInput)
-                    },
-                    onPreDownloadAndOpen = {
-                        focusManager.clearFocus()
-                        viewModel.preDownloadAndOpen(uiState.omniboxInput)
-                    },
-                    onSaveActiveSiteOffline = viewModel::downloadOrSyncActiveSite,
-                    onClear = { viewModel.updateOmniboxInput("") },
-                    onReloadOrStop = viewModel::reloadOrStop,
-                    onShieldClick = { activeSheet = ActiveSheet.SETTINGS },
-                    onAccountClick = { activeSheet = ActiveSheet.SETTINGS },
-                    onFindQueryChange = { q -> viewModel.updateFindQuery(q, findNext = true) },
-                    onFindPrev = { viewModel.updateFindQuery(uiState.findInPageQuery, findNext = false) },
-                    onFindNext = { viewModel.updateFindQuery(uiState.findInPageQuery, findNext = true) },
-                    onCloseFind = viewModel::toggleFindBar
-                )
+            if (!isFullScreenActive && !useBottomAddressBar) {
+                omniboxContent()
             }
         },
         bottomBar = {
             if (!isFullScreenActive) {
-                BrowserBottomBar(
-                    activeTab = activeTab,
-                    tabCount = uiState.tabs.size,
-                    onBack = viewModel::goBack,
-                    onForward = viewModel::goForward,
-                    onHome = viewModel::navigateHome,
-                    onOpenTabs = { activeSheet = ActiveSheet.TABS },
-                    onOpenMenu = { activeSheet = ActiveSheet.MENU }
-                )
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    if (useBottomAddressBar) {
+                        omniboxContent()
+                    }
+                    BrowserBottomBar(
+                        activeTab = activeTab,
+                        tabCount = uiState.tabs.size,
+                        onBack = viewModel::goBack,
+                        onForward = viewModel::goForward,
+                        onHome = viewModel::navigateHome,
+                        onOpenTabs = { activeSheet = ActiveSheet.TABS },
+                        onOpenMenu = { activeSheet = ActiveSheet.MENU }
+                    )
+                }
             }
         }
     ) { innerPadding ->
@@ -295,40 +463,62 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .then(if (!isFullScreenActive && useBottomAddressBar) Modifier.statusBarsPadding() else Modifier)
         ) {
-            if (activeTab == null || activeTab.isSpeedDial) {
+            if (isIncognitoLockedOverlay) {
+                IncognitoLockOverlay(
+                    onUnlockClick = { requestDeviceAuth("unlock_incognito") },
+                    onOpenNormalTab = { viewModel.createTab(isIncognito = false, initialUrl = null, select = true) }
+                )
+            } else if (activeTab == null || activeTab.isSpeedDial) {
                 SpeedDialWorkspace(
                     activeTab = activeTab,
                     bookmarks = bookmarks,
                     offlineSites = offlineSites,
                     updateState = updateState,
                     onAddShortcut = { showAddShortcutDialog = true },
+                    onEditShortcut = { editingShortcut = it },
+                    onOpenWebApp = { url, title -> viewModel.openWebApp(url, title) },
+                    onPinToHomeScreen = viewModel::pinSiteToHomeScreen,
                     onDeleteShortcut = viewModel::deleteBookmark,
                     onOpenBookmark = { url -> viewModel.loadUrlInTab(activeTab?.id ?: return@SpeedDialWorkspace, url) },
-                    onOpenOfflineSite = viewModel::openOfflineSite,
+                    onOpenOfflineSite = { viewModel.openOfflineSite(it) },
                     onSyncAllOffline = viewModel::syncAllOfflineSites,
                     onOpenSettings = { activeSheet = ActiveSheet.SETTINGS }
                 )
             } else {
                 val activeSession = viewModel.getSessionForTab(activeTab.id)
                 if (activeSession != null) {
-                    GeckoBrowserCanvas(
-                        session = activeSession,
+                    GeckoPullToRefreshContainer(
+                        canPullToRefresh = activeTab.scrollY <= 2 && !activeTab.isLoading && !isAppModeActive,
+                        isRefreshing = activeTab.isLoading,
+                        onRefresh = viewModel::reloadOrStop,
                         modifier = Modifier.fillMaxSize()
-                    )
+                    ) {
+                        GeckoBrowserCanvas(
+                            session = activeSession,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 }
             }
 
-            if (uiState.isOmniboxFocused && !isFullScreenActive) {
+            if (uiState.isOmniboxFocused && !isFullScreenActive && !isIncognitoLockedOverlay) {
                 OmniboxSuggestionsOverlay(
                     query = uiState.omniboxInput,
+                    activeUrl = activeTab?.url?.takeIf { !activeTab.isSpeedDial },
                     history = history,
                     bookmarks = bookmarks,
                     offlineSites = offlineSites,
+                    anchorBottom = useBottomAddressBar,
                     onSelectUrl = { url ->
                         focusManager.clearFocus()
                         viewModel.setOmniboxFocused(false)
                         activeTab?.let { viewModel.loadUrlInTab(it.id, url) }
+                    },
+                    onPasteAndGo = { pasted ->
+                        focusManager.clearFocus()
+                        viewModel.submitOmnibox(pasted)
                     },
                     onPreDownloadUrl = { url ->
                         focusManager.clearFocus()
@@ -346,9 +536,12 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
                 )
             }
 
-            if (uiState.isImmersiveMode && !uiState.isFullScreen) {
+            if ((uiState.isImmersiveMode || isAppModeActive) && !uiState.isFullScreen) {
                 Surface(
-                    onClick = { viewModel.setImmersiveMode(false) },
+                    onClick = {
+                        if (isAppModeActive) viewModel.exitAppMode()
+                        else viewModel.setImmersiveMode(false)
+                    },
                     shape = CircleShape,
                     color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
                     tonalElevation = 4.dp,
@@ -361,7 +554,7 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = Icons.Outlined.FullscreenExit,
-                            contentDescription = "Exit full screen",
+                            contentDescription = if (isAppModeActive) "Exit web app mode" else "Exit full screen",
                             tint = MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier.size(22.dp)
                         )
@@ -372,12 +565,28 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
     }
 
     if (showAddShortcutDialog) {
-        AddShortcutDialog(
-            onAdd = { title, url ->
+        ShortcutDialog(
+            initialTitle = "",
+            initialUrl = "",
+            isEditing = false,
+            onSave = { title, url ->
                 viewModel.addSpeedDialShortcut(title, url)
                 showAddShortcutDialog = false
             },
             onDismiss = { showAddShortcutDialog = false }
+        )
+    }
+
+    editingShortcut?.let { shortcut ->
+        ShortcutDialog(
+            initialTitle = shortcut.title,
+            initialUrl = shortcut.url,
+            isEditing = true,
+            onSave = { title, url ->
+                viewModel.updateSpeedDialShortcut(shortcut.id, title, url)
+                editingShortcut = null
+            },
+            onDismiss = { editingShortcut = null }
         )
     }
 
@@ -415,11 +624,15 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
         ActiveSheet.TABS -> TabsBottomSheet(
             tabs = uiState.tabs,
             activeTabId = uiState.activeTabId,
+            recentlyClosedCount = recentlyClosedTabs.size,
+            maskIncognitoDetails = useLockIncognito && !isIncognitoUnlocked,
             onSelectTab = { id ->
                 viewModel.selectTab(id)
                 activeSheet = ActiveSheet.NONE
             },
             onCloseTab = viewModel::closeTab,
+            onCloseAllTabs = viewModel::closeAllTabs,
+            onReopenClosedTab = viewModel::reopenLastClosedTab,
             onNewTab = { incognito ->
                 viewModel.createTab(isIncognito = incognito, initialUrl = null, select = true)
                 activeSheet = ActiveSheet.NONE
@@ -437,6 +650,10 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
                 onSaveSiteOffline = viewModel::downloadOrSyncActiveSite,
                 onToggleDesktopMode = viewModel::toggleDesktopMode,
                 onToggleImmersive = viewModel::toggleImmersiveMode,
+                onOpenReaderMode = viewModel::openReaderMode,
+                onOpenOfflinePages = viewModel::openOfflinePagesForActiveTab,
+                onPinToHomeScreen = viewModel::pinSiteToHomeScreen,
+                onSaveAsPdf = viewModel::saveActivePageAsPdf,
                 onOpenPdfPicker = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
                 onFindInPage = viewModel::toggleFindBar,
                 onShare = viewModel::shareActivePage,
@@ -451,6 +668,11 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
             bookmarks = bookmarks,
             onOpenUrl = { url -> activeTab?.let { viewModel.loadUrlInTab(it.id, url) } },
             onPreDownloadUrl = viewModel::preDownloadAndOpen,
+            onPinToHomeScreen = viewModel::pinSiteToHomeScreen,
+            onExportHtml = { exportBookmarksLauncher.launch("sakeaura_bookmarks.html") },
+            onImportHtml = {
+                importBookmarksLauncher.launch(arrayOf("text/html", "application/xhtml+xml", "text/plain"))
+            },
             onDeleteBookmark = viewModel::deleteBookmark,
             onDismiss = { activeSheet = ActiveSheet.NONE }
         )
@@ -466,9 +688,13 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
             downloads = downloads,
             offlineSites = offlineSites,
             onOpenDownload = viewModel::openDownload,
+            onCancelDownload = viewModel::cancelDownload,
+            onRetryDownload = viewModel::retryDownload,
             onDeleteDownload = viewModel::deleteDownload,
             onOpenPdfPicker = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
-            onOpenOfflineSite = viewModel::openOfflineSite,
+            onOpenOfflineSite = { viewModel.openOfflineSite(it) },
+            onOpenOfflinePages = viewModel::openOfflinePagesSheet,
+            onPinToHomeScreen = viewModel::pinSiteToHomeScreen,
             onSyncAllOffline = viewModel::syncAllOfflineSites,
             onDeleteOfflineSite = viewModel::deleteOfflineSite,
             onDismiss = { activeSheet = ActiveSheet.NONE }
@@ -479,17 +705,47 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
             preferences = preferences,
             offlineSites = offlineSites,
             bundleProgress = offlineBundleProgress,
+            liveSessionCount = uiState.liveSessionCount,
+            hibernatedTabCount = uiState.hibernatedTabCount,
+            isLowRamDevice = viewModel.isLowRamDevice,
             companionStatus = uiState.companionStatus,
             updateState = updateState,
             onSignInGoogle = { viewModel.signInWithGoogle(context) },
             onSyncAccountNow = { viewModel.syncCloudDataNow(silent = false) },
             onSignOutAccount = viewModel::signOutAccount,
             onSelectSearchEngine = viewModel::setSearchEngine,
+            onSelectSpeedProfile = viewModel::setSpeedProfile,
+            onSelectThemeMode = viewModel::setThemeMode,
+            onToggleBottomAddressBar = viewModel::setBottomAddressBar,
+            onToggleDarkWebPages = viewModel::setDarkWebPages,
+            onToggleLockIncognito = { enabled ->
+                if (enabled) {
+                    if (!DeviceAuthHelper.isDeviceSecure(context)) {
+                        uiScope.launch {
+                            snackbarHostState.showSnackbar("Set a device PIN, pattern, or fingerprint in Android Settings first")
+                        }
+                    } else {
+                        viewModel.setLockIncognitoTabs(true)
+                    }
+                } else {
+                    val hasLockedIncognito = uiState.tabs.any { it.isIncognito } && !isIncognitoUnlocked
+                    if (hasLockedIncognito && DeviceAuthHelper.isDeviceSecure(context)) {
+                        requestDeviceAuth("disable_incognito_lock")
+                    } else {
+                        viewModel.setLockIncognitoTabs(false)
+                    }
+                }
+            },
+            onClearBrowsingData = viewModel::clearBrowsingData,
+            onToggleBlockAutoplay = viewModel::setBlockAutoplay,
+            onToggleOpenSavedAsApp = viewModel::setOpenSavedSitesAsApp,
+            onFreeMemoryNow = viewModel::freeMemoryNow,
             onToggleDesktopDefault = viewModel::setDesktopModeByDefault,
             onToggleAutoCheckUpdates = viewModel::setAutoCheckUpdates,
             onToggleAutoCacheRepeat = viewModel::setAutoCacheRepeatVisits,
             onToggleOfflineFullBundle = viewModel::setOfflineFullBundle,
             onDownloadFullPage = viewModel::downloadFullPageFromSettings,
+            onCancelOfflineBundle = viewModel::cancelOfflineBundle,
             onDownloadAllSpeedDials = viewModel::downloadAllSpeedDialSites,
             onSyncAllOffline = viewModel::syncAllOfflineSites,
             onClearOfflineCache = viewModel::clearAllOfflineCache,
@@ -498,17 +754,48 @@ fun SakeAuraApp(viewModel: BrowserViewModel) {
             onInstallReadyUpdate = viewModel::installReadyUpdate,
             onDismiss = { activeSheet = ActiveSheet.NONE }
         )
+        ActiveSheet.SITE_INFO -> {
+            val infoTab = activeTab
+            if (infoTab != null && !infoTab.isSpeedDial) {
+                SiteInfoSheet(
+                    activeTab = infoTab,
+                    preferences = preferences,
+                    onChangeTextZoom = viewModel::setSiteTextZoom,
+                    onCopyUrl = viewModel::copyUrlToClipboard,
+                    onSaveAsPdf = viewModel::saveActivePageAsPdf,
+                    onOpenOfflinePages = viewModel::openOfflinePagesForActiveTab,
+                    onOpenSettings = { activeSheet = ActiveSheet.SETTINGS },
+                    onDismiss = { activeSheet = ActiveSheet.NONE }
+                )
+            } else {
+                activeSheet = ActiveSheet.NONE
+            }
+        }
+    }
+
+    offlinePagesSheetState?.let { sheetState ->
+        OfflineBundlePagesSheet(
+            site = sheetState.site,
+            pages = sheetState.pages,
+            activeUrl = activeTab?.url?.takeIf { !activeTab.isSpeedDial },
+            onSelectPage = { page -> viewModel.openOfflineBundlePage(sheetState.site, page) },
+            onOpenLive = { url -> viewModel.openSiteLive(url) },
+            onDismiss = viewModel::closeOfflinePagesSheet
+        )
     }
 }
 
 @Composable
 private fun OmniboxTopBar(
     activeTab: BrowserTab?,
+    tabCount: Int,
     accountState: AccountAuthUiState,
     omniboxInput: String,
     isFocused: Boolean,
     isFindVisible: Boolean,
     findQuery: String,
+    applyStatusBarsPadding: Boolean,
+    onSwitchTabByOffset: (Int) -> Unit,
     onInputChange: (String) -> Unit,
     onFocusChange: (Boolean) -> Unit,
     onSubmit: () -> Unit,
@@ -524,12 +811,18 @@ private fun OmniboxTopBar(
     onCloseFind: () -> Unit
 ) {
     val isIncognito = activeTab?.isIncognito == true
+    val density = LocalDensity.current
+    val swipeTriggerPx = with(density) { 48.dp.toPx() }
+    val swipeSlopPx = with(density) { 12.dp.toPx() }
+    val maxVisualShiftPx = with(density) { 28.dp.toPx() }
+    var swipeOffsetPx by remember { mutableFloatStateOf(0f) }
+
     Surface(
         color = MaterialTheme.colorScheme.surface,
         tonalElevation = 2.dp,
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(modifier = Modifier.statusBarsPadding()) {
+        Column(modifier = if (applyStatusBarsPadding) Modifier.statusBarsPadding() else Modifier) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -550,6 +843,48 @@ private fun OmniboxTopBar(
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp)
+                        .graphicsLayer { translationX = swipeOffsetPx }
+                        .pointerInput(isFocused, tabCount, activeTab?.id) {
+                            if (isFocused || tabCount <= 1) {
+                                swipeOffsetPx = 0f
+                                return@pointerInput
+                            }
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                val startX = down.position.x
+                                val startY = down.position.y
+                                var dragging = false
+                                var totalDx = 0f
+
+                                while (true) {
+                                    val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    if (!change.pressed) {
+                                        if (dragging && kotlin.math.abs(totalDx) >= swipeTriggerPx) {
+                                            // Swipe left -> next tab (+1), swipe right -> previous tab (-1)
+                                            onSwitchTabByOffset(if (totalDx < 0f) 1 else -1)
+                                        }
+                                        swipeOffsetPx = 0f
+                                        break
+                                    }
+                                    val dx = change.position.x - startX
+                                    val dy = kotlin.math.abs(change.position.y - startY)
+                                    if (!dragging) {
+                                        if (kotlin.math.abs(dx) > swipeSlopPx && kotlin.math.abs(dx) > dy * 1.4f) {
+                                            dragging = true
+                                        } else if (dy > swipeSlopPx) {
+                                            break
+                                        }
+                                    }
+                                    if (dragging) {
+                                        totalDx = dx
+                                        swipeOffsetPx = (dx * 0.45f).coerceIn(-maxVisualShiftPx, maxVisualShiftPx)
+                                        change.consume()
+                                    }
+                                }
+                            }
+                        }
+                        .testTag("omnibox_swipe_container")
                 ) {
                     Row(
                         modifier = Modifier
@@ -880,6 +1215,9 @@ private fun SpeedDialWorkspace(
     offlineSites: List<OfflineSiteEntity>,
     updateState: UpdateState,
     onAddShortcut: () -> Unit,
+    onEditShortcut: (BookmarkEntity) -> Unit,
+    onOpenWebApp: (String, String) -> Unit,
+    onPinToHomeScreen: (String, String) -> Unit,
     onDeleteShortcut: (Long) -> Unit,
     onOpenBookmark: (String) -> Unit,
     onOpenOfflineSite: (OfflineSiteEntity) -> Unit,
@@ -966,6 +1304,16 @@ private fun SpeedDialWorkspace(
             }
 
             if (cachedSites.isNotEmpty()) {
+                var offlineQuery by remember { mutableStateOf("") }
+                val filteredSites = remember(cachedSites, offlineQuery) {
+                    val q = offlineQuery.trim()
+                    if (q.isEmpty()) cachedSites.take(12)
+                    else cachedSites.filter {
+                        it.title.contains(q, ignoreCase = true) ||
+                            it.normalizedUrl.contains(q, ignoreCase = true)
+                    }.take(12)
+                }
+
                 Spacer(Modifier.height(16.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -984,44 +1332,112 @@ private fun SpeedDialWorkspace(
                         Text("Sync")
                     }
                 }
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    items(cachedSites.take(12), key = { it.normalizedUrl }) { site ->
-                        Surface(
-                            onClick = { onOpenOfflineSite(site) },
-                            shape = RoundedCornerShape(14.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.25f)),
+                if (cachedSites.size >= 2) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .padding(bottom = 8.dp)
+                    ) {
+                        Row(
                             modifier = Modifier
-                                .width(148.dp)
-                                .heightIn(min = 60.dp)
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                            Icon(
+                                imageVector = Icons.Outlined.Search,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Box(
+                                modifier = Modifier.weight(1f),
+                                contentAlignment = Alignment.CenterStart
                             ) {
-                                Icon(
-                                    imageVector = Icons.Filled.OfflinePin,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.secondary,
-                                    modifier = Modifier.size(18.dp)
+                                if (offlineQuery.isEmpty()) {
+                                    Text(
+                                        text = "Search saved sites",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                BasicTextField(
+                                    value = offlineQuery,
+                                    onValueChange = { offlineQuery = it },
+                                    singleLine = true,
+                                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
+                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("speed_dial_offline_search_input")
                                 )
-                                Spacer(Modifier.width(8.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = site.title,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                            }
+                            if (offlineQuery.isNotEmpty()) {
+                                IconButton(
+                                    onClick = { offlineQuery = "" },
+                                    modifier = Modifier.testTag("speed_dial_offline_search_clear")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Close,
+                                        contentDescription = "Clear offline search",
+                                        modifier = Modifier.size(18.dp)
                                     )
-                                    Text(
-                                        text = "${site.sizeBytes / 1024} KB • Local",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1
+                                }
+                            }
+                        }
+                    }
+                }
+                if (filteredSites.isEmpty()) {
+                    Text(
+                        text = "No saved sites match \"$offlineQuery\"",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 8.dp)
+                    )
+                } else {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        items(filteredSites, key = { it.normalizedUrl }) { site ->
+                            Surface(
+                                onClick = { onOpenOfflineSite(site) },
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.25f)),
+                                modifier = Modifier
+                                    .width(148.dp)
+                                    .heightIn(min = 60.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.OfflinePin,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier.size(18.dp)
                                     )
+                                    Spacer(Modifier.width(8.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = site.title,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "${site.sizeBytes / 1024} KB • Local",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1105,18 +1521,85 @@ private fun SpeedDialWorkspace(
                                 .testTag("speed_dial_${item.title}")
                         ) {
                             Box(modifier = Modifier.fillMaxSize()) {
-                                IconButton(
-                                    onClick = { onDeleteShortcut(item.id) },
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .testTag("remove_shortcut_${item.id}")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Delete,
-                                        contentDescription = "Remove shortcut",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                                        modifier = Modifier.size(16.dp)
-                                    )
+                                var menuExpanded by remember { mutableStateOf(false) }
+                                Box(modifier = Modifier.align(Alignment.TopEnd)) {
+                                    IconButton(
+                                        onClick = { menuExpanded = true },
+                                        modifier = Modifier.testTag("shortcut_menu_${item.id}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.MoreVert,
+                                            contentDescription = "Shortcut options",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    DropdownMenu(
+                                        expanded = menuExpanded,
+                                        onDismissRequest = { menuExpanded = false }
+                                    ) {
+                                        DropdownMenuItem(
+                                            text = { Text("Open as Web App") },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = Icons.Outlined.OpenInFull,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            },
+                                            onClick = {
+                                                menuExpanded = false
+                                                onOpenWebApp(item.url, item.title)
+                                            },
+                                            modifier = Modifier.testTag("shortcut_open_webapp_${item.id}")
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Edit") },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = Icons.Outlined.Edit,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            },
+                                            onClick = {
+                                                menuExpanded = false
+                                                onEditShortcut(item)
+                                            },
+                                            modifier = Modifier.testTag("shortcut_edit_${item.id}")
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Add to Home Screen") },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = Icons.Outlined.AddToHomeScreen,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            },
+                                            onClick = {
+                                                menuExpanded = false
+                                                onPinToHomeScreen(item.title, item.url)
+                                            },
+                                            modifier = Modifier.testTag("shortcut_pin_${item.id}")
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Remove") },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = Icons.Outlined.Delete,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.error,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            },
+                                            onClick = {
+                                                menuExpanded = false
+                                                onDeleteShortcut(item.id)
+                                            },
+                                            modifier = Modifier.testTag("remove_shortcut_${item.id}")
+                                        )
+                                    }
                                 }
                                 Column(
                                     modifier = Modifier
@@ -1183,14 +1666,27 @@ private data class OmniboxSuggestion(
 @Composable
 private fun OmniboxSuggestionsOverlay(
     query: String,
+    activeUrl: String?,
     history: List<HistoryEntity>,
     bookmarks: List<BookmarkEntity>,
     offlineSites: List<OfflineSiteEntity>,
+    anchorBottom: Boolean,
     onSelectUrl: (String) -> Unit,
+    onPasteAndGo: (String) -> Unit,
     onPreDownloadUrl: (String) -> Unit,
     onSubmitQuery: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
+    val clipboardSnippet = remember(activeUrl) {
+        readClipboardSnippet(context)?.takeIf { pasted ->
+            activeUrl.isNullOrBlank() || !pasted.equals(activeUrl.trim(), ignoreCase = true)
+        }
+    }
+    val isClipboardUrl = remember(clipboardSnippet) {
+        clipboardSnippet != null && OfflineCrawlerHelpers.isLikelyUrlText(clipboardSnippet)
+    }
+
     val trimmed = query.trim()
     val suggestions = remember(trimmed, history, bookmarks, offlineSites) {
         val combined = buildList {
@@ -1218,13 +1714,58 @@ private fun OmniboxSuggestionsOverlay(
             .clickable(onClick = onDismiss)
     ) {
         LazyColumn(
+            reverseLayout = anchorBottom,
             modifier = Modifier
                 .fillMaxWidth()
                 .widthIn(max = 640.dp)
-                .align(Alignment.TopCenter)
+                .align(if (anchorBottom) Alignment.BottomCenter else Alignment.TopCenter)
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
+            if (!clipboardSnippet.isNullOrBlank()) {
+                item(key = "clipboard_paste_and_go") {
+                    Surface(
+                        onClick = { onPasteAndGo(clipboardSnippet) },
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .padding(bottom = 4.dp)
+                            .testTag("omnibox_paste_and_go_chip")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.ContentPaste,
+                                contentDescription = if (isClipboardUrl) "Paste link and go" else "Paste text and search",
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (isClipboardUrl) "Link copied — Paste & Go" else "Copied text — Paste & Search",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                                Text(
+                                    text = clipboardSnippet,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             if (trimmed.isNotEmpty()) {
                 item(key = "submit_query") {
                     Row(
@@ -1324,16 +1865,19 @@ private fun OmniboxSuggestionsOverlay(
 }
 
 @Composable
-private fun AddShortcutDialog(
-    onAdd: (String, String) -> Unit,
+private fun ShortcutDialog(
+    initialTitle: String,
+    initialUrl: String,
+    isEditing: Boolean,
+    onSave: (String, String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var title by remember { mutableStateOf("") }
-    var url by remember { mutableStateOf("") }
+    var title by remember(initialTitle) { mutableStateOf(initialTitle) }
+    var url by remember(initialUrl) { mutableStateOf(initialUrl) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Add shortcut") },
+        title = { Text(if (isEditing) "Edit shortcut" else "Add shortcut") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
@@ -1360,13 +1904,13 @@ private fun AddShortcutDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onAdd(title, url) },
+                onClick = { onSave(title, url) },
                 enabled = url.isNotBlank(),
                 modifier = Modifier
                     .heightIn(min = 48.dp)
                     .testTag("shortcut_save_button")
             ) {
-                Text("Add")
+                Text(if (isEditing) "Save" else "Add")
             }
         },
         dismissButton = {
@@ -1384,6 +1928,103 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.findActivity()
     else -> null
+}
+
+@Composable
+private fun GeckoPullToRefreshContainer(
+    canPullToRefresh: Boolean,
+    isRefreshing: Boolean,
+    onRefresh: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    val density = LocalDensity.current
+    val triggerPx = with(density) { 84.dp.toPx() }
+    val slopPx = with(density) { 14.dp.toPx() }
+    var pullDistancePx by remember { mutableFloatStateOf(0f) }
+
+    Box(
+        modifier = modifier.pointerInput(canPullToRefresh) {
+            if (!canPullToRefresh) {
+                pullDistancePx = 0f
+                return@pointerInput
+            }
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                val startX = down.position.x
+                val startY = down.position.y
+                var pulling = false
+                var localDrag = 0f
+
+                while (true) {
+                    val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    if (!change.pressed) {
+                        if (pulling && localDrag >= triggerPx) {
+                            onRefresh()
+                        }
+                        pullDistancePx = 0f
+                        break
+                    }
+                    val dx = kotlin.math.abs(change.position.x - startX)
+                    val dy = change.position.y - startY
+                    if (!pulling) {
+                        if (dy > slopPx && dy > dx * 1.6f) {
+                            pulling = true
+                        } else if (dy < -slopPx || dx > slopPx) {
+                            // User is scrolling down the page or swiping horizontally; hands off.
+                            break
+                        }
+                    }
+                    if (pulling) {
+                        localDrag = (dy * 0.55f).coerceIn(0f, triggerPx * 1.25f)
+                        pullDistancePx = localDrag
+                    }
+                }
+            }
+        }
+    ) {
+        content()
+
+        val progress = (pullDistancePx / triggerPx).coerceIn(0f, 1f)
+        if (pullDistancePx > 8f || isRefreshing) {
+            val offsetY = if (pullDistancePx > 8f) pullDistancePx * 0.55f else 0f
+            Surface(
+                shape = CircleShape,
+                tonalElevation = 4.dp,
+                shadowElevation = 4.dp,
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 10.dp)
+                    .graphicsLayer {
+                        translationY = offsetY
+                        alpha = if (pullDistancePx > 8f) (0.4f + 0.6f * progress) else 0.9f
+                    }
+                    .size(40.dp)
+                    .testTag("pull_to_refresh_indicator")
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    if (isRefreshing && pullDistancePx <= 8f) {
+                        CircularProgressIndicator(
+                            strokeWidth = 2.5.dp,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Outlined.Refresh,
+                            contentDescription = "Pull to refresh",
+                            tint = if (progress >= 1f) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier
+                                .size(22.dp)
+                                .graphicsLayer { rotationZ = progress * 240f }
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -1407,6 +2048,7 @@ private fun GeckoBrowserCanvas(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
                 )
+                overScrollMode = android.view.View.OVER_SCROLL_NEVER
                 setSession(session)
                 viewRef = this
             }
@@ -1418,3 +2060,84 @@ private fun GeckoBrowserCanvas(
         }
     )
 }
+
+private fun readClipboardSnippet(context: Context): String? {
+    return runCatching {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return null
+        if (!cm.hasPrimaryClip()) return null
+        val desc = cm.primaryClipDescription ?: return null
+        val hasText = desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN) ||
+            desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML)
+        if (!hasText) return null
+        val raw = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+        raw.takeIf { it.isNotBlank() && it.length <= 2048 }
+    }.getOrNull()
+}
+
+@Composable
+private fun IncognitoLockOverlay(
+    onUnlockClick: () -> Unit,
+    onOpenNormalTab: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .padding(24.dp)
+            .testTag("incognito_lock_overlay"),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier.widthIn(max = 360.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.16f),
+                modifier = Modifier.size(72.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Outlined.Lock,
+                        contentDescription = "Incognito tabs locked",
+                        tint = MaterialTheme.colorScheme.tertiary,
+                        modifier = Modifier.size(34.dp)
+                    )
+                }
+            }
+            Text(
+                text = "Incognito Tabs Locked",
+                style = MaterialTheme.typography.headlineSmall,
+                textAlign = TextAlign.Center
+            )
+            Text(
+                text = "Verify your fingerprint, face, or device PIN to view private browsing tabs.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+            Button(
+                onClick = onUnlockClick,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("incognito_unlock_button")
+            ) {
+                Icon(Icons.Outlined.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Unlock Incognito")
+            }
+            TextButton(
+                onClick = onOpenNormalTab,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("incognito_open_normal_button")
+            ) {
+                Text("Open Normal Tab")
+            }
+        }
+    }
+}
+
+

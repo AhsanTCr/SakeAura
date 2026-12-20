@@ -15,9 +15,13 @@ import android.webkit.MimeTypeMap
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.example.shield.ProxyAndSafetyDetector
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.mozilla.geckoview.WebResponse
@@ -27,7 +31,9 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.coroutineContext
 
 class BrowserDownloader(
     private val context: Context,
@@ -39,6 +45,55 @@ class BrowserDownloader(
         .readTimeout(90, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
+
+    private val activeJobs = ConcurrentHashMap<Long, Job>()
+    private val activeCalls = ConcurrentHashMap<Long, Call>()
+    private val cancelledIds = ConcurrentHashMap.newKeySet<Long>()
+
+    fun cancelDownload(id: Long) {
+        cancelledIds.add(id)
+        activeCalls.remove(id)?.cancel()
+        activeJobs.remove(id)?.cancel()
+        scope.launch(Dispatchers.IO) {
+            repository.updateDownload(id, 0L, -1L, "CANCELLED", "")
+        }
+    }
+
+    fun retryDownload(
+        download: DownloadEntity,
+        extraBlockedDomains: Set<String> = emptySet(),
+        onStarted: (String) -> Unit,
+        onCompleted: (fileName: String, success: Boolean, errorMsg: String?) -> Unit = { _, _, _ -> }
+    ) {
+        val url = download.sourceUrl.trim()
+        if (url.isBlank()) {
+            onCompleted(download.fileName, false, "Source URL unavailable.")
+            return
+        }
+        if (!url.startsWith("data:", ignoreCase = true) &&
+            ProxyAndSafetyDetector.evaluateUrl(url, extraBlockedDomains).isBlocked
+        ) {
+            onCompleted("Blocked", false, "Unsafe download blocked by SakeAura shield.")
+            return
+        }
+
+        val mime = download.mimeType.ifBlank { inferMimeFromUrl(url) }
+        val fileName = download.fileName.ifBlank { deriveFileName(url, "", mime) }
+        onStarted(fileName)
+
+        scope.launch(Dispatchers.IO) {
+            repository.deleteDownload(download.id)
+            executeDownload(
+                url = url,
+                fileName = fileName,
+                contentType = mime,
+                contentLength = -1L,
+                pageReferer = null,
+                initialStream = null,
+                onCompleted = onCompleted
+            )
+        }
+    }
 
     fun enqueueExternalResponse(
         response: WebResponse,
@@ -114,6 +169,34 @@ class BrowserDownloader(
         }
     }
 
+    fun saveGeneratedPdfStream(
+        titleHint: String,
+        sourceUrl: String,
+        pdfStream: InputStream,
+        onStarted: (String) -> Unit,
+        onCompleted: (fileName: String, success: Boolean, errorMsg: String?) -> Unit = { _, _, _ -> }
+    ) {
+        val baseTitle = sanitizeFileName(
+            titleHint.trim().ifBlank {
+                runCatching { Uri.parse(sourceUrl).host }.getOrNull().orEmpty().ifBlank { "SakeAura_Page" }
+            }
+        ).removeSuffix(".pdf")
+        val fileName = "${baseTitle.take(64)}_${System.currentTimeMillis() % 100000}.pdf"
+        onStarted(fileName)
+
+        scope.launch(Dispatchers.IO) {
+            executeDownload(
+                url = sourceUrl.ifBlank { "about:blank" },
+                fileName = fileName,
+                contentType = "application/pdf",
+                contentLength = -1L,
+                pageReferer = null,
+                initialStream = pdfStream,
+                onCompleted = onCompleted
+            )
+        }
+    }
+
     private suspend fun executeDownload(
         url: String,
         fileName: String,
@@ -131,59 +214,77 @@ class BrowserDownloader(
             mimeType = contentType,
             totalBytes = contentLength
         )
+        coroutineContext[Job]?.let { job -> activeJobs[recordId] = job }
 
         var succeeded = false
+        var cancelled = false
         var errorMsg: String? = null
 
-        if (url.startsWith("data:", ignoreCase = true)) {
-            val dataResult = runCatching {
-                val bytes = decodeDataUri(url) ?: error("Invalid data URI")
-                copyStreamToTarget(
-                    input = ByteArrayInputStream(bytes),
-                    target = target,
-                    recordId = recordId,
-                    totalBytes = bytes.size.toLong(),
-                    mimeType = contentType
-                )
-            }
-            succeeded = dataResult.isSuccess
-            errorMsg = dataResult.exceptionOrNull()?.message
-        } else {
-            if (initialStream != null) {
-                val streamResult = runCatching {
-                    val written = copyStreamToTarget(
-                        input = initialStream,
+        try {
+            if (url.startsWith("data:", ignoreCase = true)) {
+                val dataResult = runCatching {
+                    val bytes = decodeDataUri(url) ?: error("Invalid data URI")
+                    copyStreamToTarget(
+                        input = ByteArrayInputStream(bytes),
                         target = target,
                         recordId = recordId,
-                        totalBytes = contentLength,
+                        totalBytes = bytes.size.toLong(),
                         mimeType = contentType
                     )
-                    if (written <= 0L) error("Empty response stream")
                 }
-                succeeded = streamResult.isSuccess
-                errorMsg = streamResult.exceptionOrNull()?.message
-            }
+                if (dataResult.exceptionOrNull() is CancellationException) throw dataResult.exceptionOrNull()!!
+                succeeded = dataResult.isSuccess
+                errorMsg = dataResult.exceptionOrNull()?.message
+            } else {
+                if (initialStream != null) {
+                    val streamResult = runCatching {
+                        val written = copyStreamToTarget(
+                            input = initialStream,
+                            target = target,
+                            recordId = recordId,
+                            totalBytes = contentLength,
+                            mimeType = contentType
+                        )
+                        if (written <= 0L) error("Empty response stream")
+                    }
+                    if (streamResult.exceptionOrNull() is CancellationException) throw streamResult.exceptionOrNull()!!
+                    succeeded = streamResult.isSuccess
+                    errorMsg = streamResult.exceptionOrNull()?.message
+                }
 
-            if (!succeeded && (url.startsWith("http://", true) || url.startsWith("https://", true))) {
-                val httpResult = runCatching {
-                    downloadViaOkHttp(
-                        url = url,
-                        target = target,
-                        recordId = recordId,
-                        pageReferer = pageReferer,
-                        fallbackMimeType = contentType
-                    )
-                }
-                succeeded = httpResult.isSuccess
-                if (!succeeded) {
-                    errorMsg = httpResult.exceptionOrNull()?.message ?: errorMsg
+                if (!succeeded && !cancelledIds.contains(recordId) &&
+                    (url.startsWith("http://", true) || url.startsWith("https://", true))
+                ) {
+                    val httpResult = runCatching {
+                        downloadViaOkHttp(
+                            url = url,
+                            target = target,
+                            recordId = recordId,
+                            pageReferer = pageReferer,
+                            fallbackMimeType = contentType
+                        )
+                    }
+                    if (httpResult.exceptionOrNull() is CancellationException) throw httpResult.exceptionOrNull()!!
+                    succeeded = httpResult.isSuccess
+                    if (!succeeded) {
+                        errorMsg = httpResult.exceptionOrNull()?.message ?: errorMsg
+                    }
                 }
             }
+        } catch (_: CancellationException) {
+            cancelled = true
+        } finally {
+            activeJobs.remove(recordId)
+            activeCalls.remove(recordId)
         }
 
-        if (!succeeded) {
+        if (cancelled || cancelledIds.remove(recordId)) {
             cleanupFailedTarget(target)
-            repository.updateDownload(recordId, 0L, contentLength, "FAILED", target.recordPath)
+            repository.updateDownload(recordId, 0L, contentLength, "CANCELLED", "")
+            onCompleted(target.displayName, false, "Cancelled: ${target.displayName}")
+        } else if (!succeeded) {
+            cleanupFailedTarget(target)
+            repository.updateDownload(recordId, 0L, contentLength, "FAILED", "")
             onCompleted(target.displayName, false, errorMsg ?: "Download failed.")
         } else {
             onCompleted(target.displayName, true, null)
@@ -208,7 +309,10 @@ class BrowserDownloader(
             reqBuilder.header("Referer", pageReferer)
         }
 
-        client.newCall(reqBuilder.build()).execute().use { resp ->
+        val call = client.newCall(reqBuilder.build())
+        activeCalls[recordId] = call
+        call.execute().use { resp ->
+            if (cancelledIds.contains(recordId)) throw CancellationException("Download cancelled")
             if (!resp.isSuccessful) error("HTTP ${resp.code}")
             val body = resp.body ?: error("Empty download body")
             val total = body.contentLength()
@@ -238,14 +342,20 @@ class BrowserDownloader(
         target.openOutputStream().use { out ->
             input.use { stream ->
                 val buf = ByteArray(16 * 1024)
-                var lastUpdate = 0L
+                var lastUpdateBytes = 0L
+                var lastUpdateMs = System.currentTimeMillis()
                 while (true) {
+                    if (!coroutineContext.isActive || cancelledIds.contains(recordId)) {
+                        throw CancellationException("Download cancelled")
+                    }
                     val read = stream.read(buf)
                     if (read == -1) break
                     out.write(buf, 0, read)
                     written += read
-                    if (written - lastUpdate >= 64 * 1024) {
-                        lastUpdate = written
+                    val now = System.currentTimeMillis()
+                    if (written - lastUpdateBytes >= 64 * 1024 || now - lastUpdateMs >= 250L) {
+                        lastUpdateBytes = written
+                        lastUpdateMs = now
                         repository.updateDownload(
                             id = recordId,
                             downloadedBytes = written,
